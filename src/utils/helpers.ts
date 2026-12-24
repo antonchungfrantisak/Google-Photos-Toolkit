@@ -25,6 +25,36 @@ export function defer<T>(fn: () => T): Promise<T> {
 }
 
 /**
+ * Runs `mapItem` over `items`, at most `maxConcurrent` at a time, and returns
+ * the results in order. After a failure no new items are started; the running
+ * ones are awaited and the first error is rethrown.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  maxConcurrent: number,
+  mapItem: (item: T) => Promise<R>
+): Promise<R[]> {
+  const mappedItems = new Array<R>(items.length);
+  let nextIndex = 0;
+  let hasFailed = false;
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length && !hasFailed) {
+      const index = nextIndex++;
+      try {
+        mappedItems[index] = await mapItem(items[index]);
+      } catch (error) {
+        hasFailed = true;
+        throw error;
+      }
+    }
+  };
+  // Without a valid limit, read one at a time: no worker at all would return an empty list.
+  const workerCount = maxConcurrent >= 1 ? Math.min(maxConcurrent, items.length) : 1;
+  await allOrFirstError(Array.from({ length: workerCount }, runWorker));
+  return mappedItems;
+}
+
+/**
  * Like `Promise.all`, but waits for every promise to settle before rethrowing
  * the first rejection. A task's parallel reads then never outlive the task:
  * with `Promise.all`, one failure would end the run while sibling requests

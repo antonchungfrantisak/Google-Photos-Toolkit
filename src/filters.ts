@@ -141,7 +141,7 @@ export function filterFavorite(mediaItems: MediaItem[], filter: Filter): MediaIt
   return result;
 }
 
-function toDecimalDegrees(microDeg: number): number {
+export function toDecimalDegrees(microDeg: number): number {
   // Values > 360 or < -360 are clearly microdegrees
   return Math.abs(microDeg) > 360 ? microDeg / 1e7 : microDeg;
 }
@@ -152,7 +152,8 @@ export function filterByLocation(mediaItems: MediaItem[], filter: Filter): Media
   if (filter.hasLocation === 'true') {
     result = result.filter((item) => item.geoLocation?.coordinates?.length);
   } else if (filter.hasLocation === 'false') {
-    result = result.filter((item) => !item.geoLocation?.coordinates?.length);
+    // An item whose location is unknown matches neither choice.
+    result = result.filter((item) => item.geoLocation && !item.geoLocation.coordinates?.length);
   }
 
   const south = parseFloat(filter.boundSouth ?? '');
@@ -250,11 +251,16 @@ async function generateImageHash(hashSize: number, blob: Blob, core: Core): Prom
 
   const img = new Image();
   const url = URL.createObjectURL(blob);
-  await new Promise<void>((resolve, reject) => {
-    img.onload = () => resolve();
-    img.onerror = reject;
+  const isDecoded = await new Promise<boolean>((resolve) => {
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
     img.src = url;
   });
+  if (!isDecoded) {
+    URL.revokeObjectURL(url);
+    log('Skipped a thumbnail the browser could not decode', 'error');
+    return null;
+  }
 
   if (!core.isProcessRunning) {
     URL.revokeObjectURL(url);

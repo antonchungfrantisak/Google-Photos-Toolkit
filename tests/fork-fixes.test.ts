@@ -1,0 +1,252 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'fs';
+
+vi.mock('../src/windowGlobalData', () => ({ windowGlobalData: {} }));
+
+import Core from '../src/gptk-core';
+import ApiUtils from '../src/api/api-utils';
+import parser from '../src/api/parser';
+import * as filters from '../src/filters';
+import { parseDateFromFilename } from '../src/utils/parseDateFromFilename';
+import { mapWithConcurrency } from '../src/utils/helpers';
+import type { Action, ApiSettings, Filter, LibraryGenericPage, LibraryTimelinePage, MediaItem } from '../src/types';
+
+const settings: ApiSettings = {
+  maxConcurrentSingleApiReq: 1,
+  maxConcurrentBatchApiReq: 2,
+  operationSize: 10,
+  lockedFolderOpSize: 10,
+  infoSize: 10,
+};
+
+function makeItem(key: string, extra: Partial<MediaItem> = {}): MediaItem {
+  return { mediaKey: key, dedupKey: key, timestamp: 1000, creationTimestamp: 1000, ...extra };
+}
+
+function runningCore(): Core {
+  const core = new Core();
+  core.isProcessRunning = true;
+  core.apiUtils = new ApiUtils(core, settings);
+  return core;
+}
+
+function readFixture(rpcid: string): unknown {
+  return JSON.parse(fs.readFileSync(new URL(`./fixtures/parser/${rpcid}.json`, import.meta.url), 'utf8'));
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('location', () => {
+  const libraryItems = [
+    makeItem('with', { mediaKey: 'library-with', geoLocation: { coordinates: [407127752, -740059728] } }),
+    makeItem('without', { mediaKey: 'library-without', geoLocation: {} }),
+  ];
+  libraryItems[0].dedupKey = 'with';
+  libraryItems[1].dedupKey = 'without';
+
+  it('is unknown in recorded search responses and known in timeline responses', () => {
+    const searchPage = parser(readFixture('EzkLib'), 'EzkLib') as LibraryGenericPage;
+    const timelinePage = parser(readFixture('lcxiM'), 'lcxiM') as LibraryTimelinePage;
+    expect(searchPage.items!.every((item) => item.geoLocation === undefined)).toBe(true);
+    expect(timelinePage.items!.every((item) => item.geoLocation !== undefined)).toBe(true);
+    expect(filters.filterByLocation(searchPage.items!, { hasLocation: 'false' })).toEqual([]);
+    expect(filters.filterByLocation(timelinePage.items!, { hasLocation: 'false' })).toHaveLength(499);
+  });
+
+  it.each([
+    ['true', ['with']],
+    ['false', ['without']],
+  ] as const)('is looked up in the library for other sources (hasLocation %s)', async (hasLocation, expectedKeys) => {
+    const core = runningCore();
+    vi.spyOn(core, 'getLibraryItemsByTakenDate').mockResolvedValue(libraryItems);
+    const albumItems = ['with', 'without', 'not-in-library'].map((key) => makeItem(key));
+
+    const result = await core.applyFilters(albumItems, { hasLocation }, 'albums');
+
+    expect(result.map((item) => item.mediaKey)).toEqual(expectedKeys);
+  });
+
+  it('is not looked up when the source already has it', async () => {
+    const core = runningCore();
+    const readLibrary = vi.spyOn(core, 'getLibraryItemsByTakenDate');
+    await core.applyFilters(libraryItems, { hasLocation: 'true' }, 'library');
+    expect(readLibrary).not.toHaveBeenCalled();
+  });
+
+  it('is exported as decimal degrees, and left blank when unknown', async () => {
+    const core = runningCore();
+    vi.spyOn(core, 'getLibraryItemsByTakenDate').mockResolvedValue(libraryItems);
+    vi.spyOn(core.apiUtils, 'getBatchMediaInfoChunked').mockResolvedValue([]);
+    const download = vi.spyOn(core.apiUtils as never, 'downloadTextFile' as never).mockReturnValue(undefined as never);
+
+    await core.executeAction({ elementId: 'exportMetadata' } as Action, {
+      mediaItems: ['with', 'without', 'not-in-library'].map((key) => makeItem(key)),
+      source: 'albums',
+      preserveOrder: false,
+    });
+
+    const csv = (download.mock.calls[0] as unknown as string[])[1];
+    expect(csv.startsWith('\uFEFFmediaKey,')).toBe(true);
+    const [headers, ...rows] = csv.slice(1).trim().split('\n').map((line) => line.split(','));
+    const column = (name: string): string[] => rows.map((row) => row[headers.indexOf(name)]);
+    expect(column('hasLocation')).toEqual(['true', 'false', '']);
+    expect(column('latitude')).toEqual(['40.7127752', '', '']);
+    expect(column('longitude')).toEqual(['-74.0059728', '', '']);
+  });
+});
+
+describe('date interval', () => {
+  const page = (key: string, timestamp: number, nextPageId?: string): LibraryTimelinePage => ({
+    items: [makeItem(key, { timestamp })],
+    lastItemTimestamp: timestamp,
+    nextPageId,
+  });
+
+  it.each(['include', 'exclude'] as const)('refuses a reversed interval (%s)', (intervalType) => {
+    const filter: Filter = { intervalType, lowerBoundaryDate: '2024-01-01T00:00', higherBoundaryDate: '2023-01-01T00:00' };
+    expect(() => new Core().preChecks(filter)).toThrow('Invalid Date Interval');
+  });
+
+  it('accepts an interval with one or no date', () => {
+    expect(() => new Core().preChecks({ lowerBoundaryDate: '2024-01-01T00:00' })).not.toThrow();
+    expect(() => new Core().preChecks({ higherBoundaryDate: '2024-01-01T00:00' })).not.toThrow();
+    expect(() => new Core().preChecks({})).not.toThrow();
+  });
+
+  it('stops at the "To" date when excluding without a "From" date', async () => {
+    const core = runningCore();
+    const readPage = vi
+      .spyOn(core.api, 'getItemsByTakenDate')
+      .mockResolvedValueOnce(page('newer', 9000, 'p2'))
+      .mockResolvedValueOnce(page('older', 3000, 'p3'))
+      .mockRejectedValue(new Error('read past the interval'));
+
+    const items = await core.getLibraryItemsByTakenDate({ intervalType: 'exclude', higherBoundaryDate: new Date(5000).toISOString() });
+
+    expect(items.map((item) => item.mediaKey)).toEqual(['newer']);
+    expect(readPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('jumps over the excluded interval when both dates are set', async () => {
+    const core = runningCore();
+    const readPage = vi
+      .spyOn(core.api, 'getItemsByTakenDate')
+      .mockResolvedValueOnce(page('newer', 9000, 'p2'))
+      .mockResolvedValueOnce(page('excluded', 4000, 'p3'))
+      .mockResolvedValueOnce(page('older', 1000));
+
+    const items = await core.getLibraryItemsByTakenDate({
+      intervalType: 'exclude',
+      lowerBoundaryDate: new Date(2000).toISOString(),
+      higherBoundaryDate: new Date(5000).toISOString(),
+    });
+
+    expect(items.map((item) => item.mediaKey)).toEqual(['newer', 'older']);
+    expect(readPage.mock.calls[2][0]).toBe(2000);
+  });
+});
+
+describe('similarity', () => {
+  it('does not compare a photo with itself when it is in two albums', async () => {
+    const core = runningCore();
+    const filterSimilar = vi.spyOn(filters, 'filterSimilar').mockResolvedValue([]);
+    const itemInTwoAlbums = [makeItem('a', { sourceAlbumMediaKey: 'A' }), makeItem('a', { sourceAlbumMediaKey: 'B' }), makeItem('b')];
+
+    await core.applyFilters(itemInTwoAlbums, { similarityThreshold: '0.9' }, 'albums');
+
+    expect(filterSimilar.mock.calls[0][1].map((item) => item.dedupKey)).toEqual(['a', 'b']);
+  });
+});
+
+describe('mapWithConcurrency', () => {
+  it('keeps the order and the limit', async () => {
+    let running = 0;
+    let mostRunning = 0;
+    const doubled = await mapWithConcurrency([5, 1, 4, 2, 3], 2, async (value) => {
+      mostRunning = Math.max(mostRunning, ++running);
+      await new Promise((resolve) => setTimeout(resolve, value));
+      running--;
+      return value * 2;
+    });
+    expect(doubled).toEqual([10, 2, 8, 4, 6]);
+    expect(mostRunning).toBe(2);
+  });
+
+  it('starts nothing new after a failure and rethrows it', async () => {
+    const mapItem = vi.fn((value: number) => (value === 1 ? Promise.reject(new Error('failed')) : Promise.resolve(value)));
+    await expect(mapWithConcurrency([1, 2, 3, 4, 5, 6], 1, mapItem)).rejects.toThrow('failed');
+    expect(mapItem).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([NaN, 0, undefined as unknown as number])('still reads every item with an invalid limit (%s)', async (limit) => {
+    await expect(mapWithConcurrency([1, 2, 3], limit, (value) => Promise.resolve(value))).resolves.toEqual([1, 2, 3]);
+  });
+
+  it('returns an empty list for no items', async () => {
+    await expect(mapWithConcurrency([], 3, () => Promise.resolve(1))).resolves.toEqual([]);
+  });
+});
+
+describe('dates from filenames', () => {
+  it.each([
+    ['PXL_20230515_143022123.jpg', [14, 30, 22]],
+    ['PXL_20230515_143022123.MP.jpg', [14, 30, 22]],
+    ['Screenshot_2023-05-15-00-30-22.png', [0, 30, 22]],
+    ['Screenshot_2023-05-15-14-00-22.png', [14, 0, 22]],
+    ['WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg', [14, 30, 22]],
+    ['Screenshot 2023-05-15 at 10.30.22\u202fPM.png', [22, 30, 22]],
+    ['Screenshot 2023-05-15 at 12.05.09 AM.png', [0, 5, 9]],
+    ['Screenshot 2023-05-15 at 12.05.09 PM.png', [12, 5, 9]],
+    ['Screenshot 2023-05-15 at 14.30.22.png', [14, 30, 22]],
+    ['photo_20230515.jpg', [0, 0, 0]],
+  ])('reads the time in %s', (fileName, expectedTime) => {
+    const parsedDate = parseDateFromFilename(fileName)!;
+    expect([parsedDate.year, parsedDate.month, parsedDate.day]).toEqual([2023, 5, 15]);
+    expect([parsedDate.hour, parsedDate.minute, parsedDate.second]).toEqual(expectedTime);
+    const localDate = new Date(parsedDate.timestamp);
+    expect([localDate.getHours(), localDate.getMinutes(), localDate.getSeconds()]).toEqual(expectedTime);
+  });
+
+  describe('sent to Google', () => {
+    const hour = 3_600_000;
+    let sentItems: Array<{ timestampSec: number; timezoneSec: number }>;
+
+    async function setDate(fileName: string, timezoneOffset?: number): Promise<void> {
+      const utils = new ApiUtils({ isProcessRunning: true } as unknown as Core, settings);
+      vi.spyOn(utils, 'getBatchMediaInfoChunked').mockResolvedValue([{ mediaKey: 'a', fileName, timezoneOffset }]);
+      vi.spyOn(utils.api, 'setItemsTimestamp').mockImplementation((items) => {
+        sentItems = items;
+        return Promise.resolve(null);
+      });
+      await utils.setTimestampFromFilename([makeItem('a')]);
+    }
+
+    beforeEach(() => {
+      sentItems = [];
+    });
+
+    it.each([9 * hour, 0, -5 * hour])('uses the time zone of the photo (%d ms)', async (timezoneOffset) => {
+      await setDate('IMG_20230515_143022.jpg', timezoneOffset);
+      const { timestampSec, timezoneSec } = sentItems[0];
+      expect(timezoneSec * 1000).toBe(timezoneOffset);
+      // The time shown in the photo's own time zone is the time in its name.
+      expect(new Date((timestampSec + timezoneSec) * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
+    });
+
+    it('uses the time zone of the browser when the photo has none', async () => {
+      await setDate('IMG_20230515_143022.jpg');
+      const { timestampSec, timezoneSec } = sentItems[0];
+      expect(timestampSec * 1000).toBe(new Date(2023, 4, 15, 14, 30, 22).getTime());
+      expect(new Date((timestampSec + timezoneSec) * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
+    });
+
+    it('reads Pixel names as UTC', async () => {
+      await setDate('PXL_20230515_143022123.jpg', 9 * hour);
+      expect(new Date(sentItems[0].timestampSec * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
+      expect(sentItems[0].timezoneSec).toBe(9 * 3600);
+    });
+  });
+});

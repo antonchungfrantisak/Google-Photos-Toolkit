@@ -12,8 +12,9 @@ function htmlTemplatePrep(template: string): string {
 
 export function insertUi(): void {
   // For inserting HTML to work with Trusted Types
-  const win = window as unknown as { trustedTypes?: { createPolicy: (name: string, policy: { createHTML: (s: string) => string }) => void } };
-  if (win.trustedTypes?.createPolicy) {
+  const win = window as unknown as { trustedTypes?: { defaultPolicy: unknown; createPolicy: (name: string, policy: { createHTML: (s: string) => string }) => void } };
+  // Creating a second default policy throws, e.g. when another userscript already made one.
+  if (win.trustedTypes && !win.trustedTypes.defaultPolicy) {
     win.trustedTypes.createPolicy('default', {
       createHTML: (s: string) => s,
     });

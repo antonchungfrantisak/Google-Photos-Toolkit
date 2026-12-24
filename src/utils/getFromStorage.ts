@@ -1,7 +1,7 @@
 import { windowGlobalData } from '../windowGlobalData';
 
 export default function getFromStorage<T = unknown>(key: string): T | null {
-  if (typeof Storage !== 'undefined') {
+  if (typeof localStorage !== 'undefined') {
     const userStorage = JSON.parse(localStorage.getItem(windowGlobalData.account) ?? '{}') as Record<string, unknown>;
     const storedData = userStorage[key] as T | undefined;
 

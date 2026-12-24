@@ -1,7 +1,7 @@
 import Api, { TaskStoppedError } from './api/api';
 import ApiUtils from './api/api-utils';
 import { getNextPageId } from './api/pagination';
-import { timeToHHMMSS, isPatternValid, allOrFirstError } from './utils/helpers';
+import { timeToHHMMSS, isPatternValid, mapWithConcurrency } from './utils/helpers';
 import log from './ui/logic/log';
 import getFromStorage from './utils/getFromStorage';
 import * as filters from './filters';
@@ -67,7 +67,13 @@ export default class Core {
       unFavorite: async (p) => p.apiUtils.unFavorite(p.mediaItems),
       copyDescFromOther: async (p) => p.apiUtils.copyDescriptionFromOther(p.mediaItems),
       setDateFromFilename: async (p) => p.apiUtils.setTimestampFromFilename(p.mediaItems),
-      exportMetadata: async (p) => p.apiUtils.exportMetadata(p.mediaItems),
+      exportMetadata: async (p) => {
+        // Trash and Locked Folder items are not in the library, so it can't tell their location.
+        const isInLibrary = p.source !== 'trash' && p.source !== 'lockedFolder';
+        const mediaItems = isInLibrary ? await this.addLocationsFromLibrary(p.mediaItems) : p.mediaItems;
+        if (!p.apiUtils.isActive()) return;
+        await p.apiUtils.exportMetadata(mediaItems);
+      },
     };
   }
 
@@ -175,12 +181,10 @@ export default class Core {
           return [];
         }
         log(`Shared Links Found: ${sharedLinks.length}`);
-        const sharedLinkItems = await allOrFirstError(
-          sharedLinks.map(async (sharedLink) => {
-            log('Getting shared link items');
-            return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
-          })
-        );
+        const sharedLinkItems = await mapWithConcurrency(sharedLinks, this.apiUtils.maxConcurrentBatchApiReq, async (sharedLink) => {
+          log('Getting shared link items');
+          return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
+        });
         return sharedLinkItems.flat();
       },
       albums: async () => {
@@ -201,18 +205,16 @@ export default class Core {
             if (typeof album.isShared === 'boolean') sharedByAlbumKey.set(album.mediaKey, album.isShared);
           }
         }
-        const albumItems = await allOrFirstError(
-          albumMediaKeys.map(async (albumMediaKey) => {
-            log('Getting album items');
-            const { title: albumTitle, items } = await this.apiUtils.getAllMediaInAlbumWithContext(albumMediaKey);
-            return items.map((item) => ({
-              ...item,
-              sourceAlbumMediaKey: albumMediaKey,
-              sourceAlbumTitle: albumTitle,
-              sourceAlbumIsShared: sharedByAlbumKey.get(albumMediaKey) ?? false,
-            }));
-          })
-        );
+        const albumItems = await mapWithConcurrency(albumMediaKeys, this.apiUtils.maxConcurrentBatchApiReq, async (albumMediaKey) => {
+          log('Getting album items');
+          const { title: albumTitle, items } = await this.apiUtils.getAllMediaInAlbumWithContext(albumMediaKey);
+          return items.map((item) => ({
+            ...item,
+            sourceAlbumMediaKey: albumMediaKey,
+            sourceAlbumTitle: albumTitle,
+            sourceAlbumIsShared: sharedByAlbumKey.get(albumMediaKey) ?? false,
+          }));
+        });
         return albumItems.flat();
       },
     };
@@ -250,7 +252,7 @@ export default class Core {
       },
       {
         condition: Boolean(filter.hasLocation ?? filter.boundSouth ?? filter.boundWest ?? filter.boundNorth ?? filter.boundEast),
-        method: () => filters.filterByLocation(filteredItems, filter),
+        method: async () => filters.filterByLocation(await this.addLocationsFromLibrary(filteredItems), filter),
       },
       {
         condition: !!filter.uploadStatus,
@@ -314,7 +316,9 @@ export default class Core {
     }
 
     if (filteredItems.length > 0 && filter.similarityThreshold) {
-      filteredItems = await filters.filterSimilar(this, filteredItems, filter);
+      // A photo read from two albums is one photo, not a pair of similar ones.
+      const itemsByDedupKey = new Map(filteredItems.map((item) => [item.dedupKey, item]));
+      filteredItems = await filters.filterSimilar(this, [...itemsByDedupKey.values()], filter);
     }
 
     return filteredItems;
@@ -323,12 +327,10 @@ export default class Core {
   async excludeAlbumItems(mediaItems: MediaItem[], filter: Filter): Promise<MediaItem[]> {
     const albumMediaKeys = Array.isArray(filter.albumsExclude) ? filter.albumsExclude : [filter.albumsExclude ?? ''];
 
-    const excludedItemArrays = await allOrFirstError(
-      albumMediaKeys.map(async (albumMediaKey) => {
-        log('Getting album items to exclude');
-        return await this.apiUtils.getAllMediaInAlbum(albumMediaKey);
-      })
-    );
+    const excludedItemArrays = await mapWithConcurrency(albumMediaKeys, this.apiUtils.maxConcurrentBatchApiReq, async (albumMediaKey) => {
+      log('Getting album items to exclude');
+      return await this.apiUtils.getAllMediaInAlbum(albumMediaKey);
+    });
 
     log('Excluding album items');
     const excludeKeys = new Set(excludedItemArrays.flat().map((item) => item.dedupKey));
@@ -339,11 +341,9 @@ export default class Core {
     log('Getting shared links items to exclude');
     const sharedLinks = await this.apiUtils.getAllSharedLinks();
 
-    const excludedItemArrays = await allOrFirstError(
-      sharedLinks.map(async (sharedLink) => {
-        return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
-      })
-    );
+    const excludedItemArrays = await mapWithConcurrency(sharedLinks, this.apiUtils.maxConcurrentBatchApiReq, async (sharedLink) => {
+      return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
+    });
 
     log('Excluding shared items');
     const excludeKeys = new Set(excludedItemArrays.flat().map((item) => item.dedupKey));
@@ -359,6 +359,39 @@ export default class Core {
       return { ...item, ...matchingInfoItem };
     });
     return extendedMediaItems;
+  }
+
+  /**
+   * Fills in missing locations from the library timeline, the only list that
+   * includes them. Items are matched by dedupKey. An item that is not in the
+   * library (e.g. someone else's photo in a shared album) keeps an unknown location.
+   */
+  async addLocationsFromLibrary(mediaItems: MediaItem[]): Promise<MediaItem[]> {
+    const itemsWithoutLocationInfo = mediaItems.filter((item) => !item.geoLocation);
+    if (itemsWithoutLocationInfo.length === 0) return mediaItems;
+
+    let earliestTimestamp = Infinity;
+    let latestTimestamp = -Infinity;
+    for (const { timestamp } of itemsWithoutLocationInfo) {
+      earliestTimestamp = Math.min(earliestTimestamp, timestamp);
+      latestTimestamp = Math.max(latestTimestamp, timestamp);
+    }
+
+    log('Reading locations from the library');
+    const libraryItems = await this.getLibraryItemsByTakenDate({
+      intervalType: 'include',
+      lowerBoundaryDate: new Date(earliestTimestamp).toISOString(),
+      higherBoundaryDate: new Date(latestTimestamp).toISOString(),
+    });
+    const locationByDedupKey = new Map(libraryItems.map((item) => [item.dedupKey, item.geoLocation]));
+    const itemsWithLocations = mediaItems.map((item) => ({
+      ...item,
+      geoLocation: item.geoLocation ?? locationByDedupKey.get(item.dedupKey),
+    }));
+
+    const unknownLocationCount = itemsWithLocations.filter((item) => !item.geoLocation).length;
+    if (unknownLocationCount > 0) log(`Location unknown for ${unknownLocationCount} items that are not in your library`);
+    return itemsWithLocations;
   }
 
   async getLibraryItemsByTakenDate(filter: Filter): Promise<MediaItem[]> {
@@ -401,9 +434,10 @@ export default class Core {
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
         log(`Found ${mediaPage.items.length} items`);
         mediaItems.push(...mediaPage.items);
-      } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && nextPageTimestamp > lowerBoundaryDate));
+      } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && nextPageTimestamp >= lowerBoundaryDate));
     } else if ((Number.isInteger(lowerBoundaryDate) || Number.isInteger(higherBoundaryDate)) && filter.intervalType === 'exclude') {
       let nextPageTimestamp: number | null = null;
+      let isRestExcluded = false;
       do {
         if (!this.isProcessRunning) return mediaItems;
         const mediaPage = await readPage(nextPageTimestamp);
@@ -412,16 +446,16 @@ export default class Core {
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp < lowerBoundaryDate || item.timestamp > higherBoundaryDate);
 
         if (nextPageTimestamp > lowerBoundaryDate && nextPageTimestamp < higherBoundaryDate) {
-          nextPageTimestamp = lowerBoundaryDate;
-        } else {
-          nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
+          // Without a "From" date, everything older is excluded: there is no date to jump to.
+          if (lowerBoundaryDate === -Infinity) isRestExcluded = true;
+          else nextPageTimestamp = lowerBoundaryDate;
         }
 
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
 
         log(`Found ${mediaPage.items.length} items`);
         mediaItems.push(...mediaPage.items);
-      } while (nextPageId);
+      } while (nextPageId && !isRestExcluded);
     } else {
       let nextPageTimestamp: number | null = null;
       do {
@@ -483,6 +517,10 @@ export default class Core {
     if (filter.descriptionRegex) {
       const isValid = isPatternValid(filter.descriptionRegex);
       if (isValid !== true) throw new Error(String(isValid));
+    }
+    // With "Exclude", a reversed interval would match the whole library.
+    if (new Date(filter.lowerBoundaryDate ?? '').getTime() >= new Date(filter.higherBoundaryDate ?? '').getTime()) {
+      throw new Error('Invalid Date Interval: From must be earlier than To');
     }
     if (parseInt(filter.lowerBoundarySize ?? '0') >= parseInt(filter.higherBoundarySize ?? '0') &&
         parseInt(filter.lowerBoundarySize ?? '0') > 0 && parseInt(filter.higherBoundarySize ?? '0') > 0) {

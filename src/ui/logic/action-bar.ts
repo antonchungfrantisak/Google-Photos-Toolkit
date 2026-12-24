@@ -89,6 +89,12 @@ async function runAction(actionId: string): Promise<void> {
     return;
   }
 
+  // An empty batch size would process nothing and still report success.
+  if (document.querySelector<HTMLFormElement>('.settings-form')?.checkValidity() === false) {
+    log('Advanced Settings contain an empty or invalid number. Correct it or press Default.', 'error');
+    return;
+  }
+
   const filter = getFormData('.filters-form') as unknown as Filter;
   const apiSettings = getFormData('.settings-form');
 

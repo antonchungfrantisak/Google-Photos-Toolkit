@@ -34,6 +34,9 @@ import type {
 */
 
 function libraryItemParse(itemData: any): MediaItem {
+  // Only the timeline (lcxiM) sends this entry, also for items without a location.
+  // Search, Favorites and the upload-date list omit it: their location is unknown.
+  const locationEntry = itemData?.at(-1)?.[129168200];
   return {
     mediaKey: itemData?.[0],
     timestamp: itemData?.[2],
@@ -51,10 +54,12 @@ function libraryItemParse(itemData: any): MediaItem {
     isLivePhoto: itemData?.at(-1)?.[146008172] ? true : false,
     livePhotoDuration: itemData?.at(-1)?.[146008172]?.[1],
     isOwned: itemData[7]?.filter((subArray: any[]) => subArray.includes(27)).length === 0,
-    geoLocation: {
-      coordinates: itemData?.at(-1)?.[129168200]?.[1]?.[0],
-      name: itemData?.at(-1)?.[129168200]?.[1]?.[4]?.[0]?.[1]?.[0]?.[0],
-    },
+    geoLocation: locationEntry
+      ? {
+        coordinates: locationEntry[1]?.[0],
+        name: locationEntry[1]?.[4]?.[0]?.[1]?.[0]?.[0],
+      }
+      : undefined,
   };
 }
 

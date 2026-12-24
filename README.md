@@ -2,6 +2,8 @@
 
 Bulk organize your media
 
+This is a fork of [xob0t/Google-Photos-Toolkit](https://github.com/xob0t/Google-Photos-Toolkit), based on version 3.3.2. [What this fork changes](#changes-in-this-fork)
+
 ![demo](media/demo.png)
 
 ## How It Works
@@ -12,8 +14,24 @@ In your browser, utilizing GP's undocumented web api
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) userscript manager for your browser
    - If you're on Android, try [Firefox](https://www.mozilla.org/firefox/browsers/mobile/android/), it supports Tampermonkey
-2. Click [Install](https://github.com/xob0t/Google-Photos-Toolkit/releases/latest/download/google_photos_toolkit.user.js)
+2. Click [Install](https://raw.githubusercontent.com/antonchungfrantisak/Google-Photos-Toolkit/main/google_photos_toolkit.user.js)
 3. Accept installation
+4. If the original Google Photos Toolkit is installed too, turn it off in Tampermonkey. Both use the same window.
+
+Tampermonkey then updates the script from this repository.
+
+## Changes in this fork
+
+### 3.4.0
+
+- **Location filter:** "No Location" also matched photos that have a location when the source was Search, Favorites, Albums, Shared or "Date Uploaded", because Google leaves the location out of those lists. The script now looks it up in the library. Items whose location stays unknown match neither choice.
+- **Date from Name:** keeps the time in names such as `PXL_20230515_143022123.jpg`, in times just after midnight and in AM/PM names, and uses the photo's own time zone instead of the browser's.
+- **Date interval:** a reversed interval with "Exclude" matched the whole library. It now stops with an error.
+- **Similarity:** a photo that is in two selected albums no longer counts as its own duplicate, and one unreadable thumbnail no longer ends the task.
+- **Export Metadata:** correct location columns in decimal degrees, and accents and non-Latin letters open correctly in Excel.
+- **Many albums or shared links:** read a few at a time instead of all at once. "Max Concurrent Bulk Requests" sets how many.
+- **Advanced Settings:** an empty number is reported instead of processing nothing.
+- The script also starts when another userscript has already created a default Trusted Types policy.
 
 ### Finding space-consuming media
 

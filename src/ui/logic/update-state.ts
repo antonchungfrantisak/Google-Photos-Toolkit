@@ -122,12 +122,12 @@ export function updateUI(): void {
       if (filterElements.quality) toggleVisibility(filterElements.quality, true);
       if (filterElements.size) toggleVisibility(filterElements.size, true);
       if (filterElements.resolution) toggleVisibility(filterElements.resolution, true);
-      if (filterElements.location) toggleVisibility(filterElements.location, true);
       if (filterElements.filename) toggleVisibility(filterElements.filename, true);
       if (filterElements.description) toggleVisibility(filterElements.description, true);
       if (filterElements.space) toggleVisibility(filterElements.space, true);
-      if (!isActiveTab('lockedFolder') && filterElements.excludeAlbums) {
-        toggleVisibility(filterElements.excludeAlbums, true);
+      if (!isActiveTab('lockedFolder')) {
+        if (filterElements.location) toggleVisibility(filterElements.location, true);
+        if (filterElements.excludeAlbums) toggleVisibility(filterElements.excludeAlbums, true);
       }
       if (!isActiveTab('sharedLinks') && filterElements.excludeShared) {
         toggleVisibility(filterElements.excludeShared, true);

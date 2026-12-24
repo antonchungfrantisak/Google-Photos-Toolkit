@@ -3,6 +3,7 @@ import { getNextPageId } from './pagination';
 import log from '../ui/logic/log';
 import splitArrayIntoChunks from '../utils/splitArrayIntoChunks';
 import { apiSettingsDefault } from './api-utils-default-presets';
+import { toDecimalDegrees } from '../filters';
 import { parseDateFromFilename, formatParsedDate } from '../utils/parseDateFromFilename';
 import type { MediaItem, Album, SharedLink, ApiSettings, PaginatedPage, ItemInfoExt, BulkMediaInfo } from '../types';
 import type Core from '../gptk-core';
@@ -723,18 +724,28 @@ export default class ApiUtils {
       const parsedDate = parseDateFromFilename(item.fileName);
       if (!parsedDate) continue;
 
-      const timestampSec = Math.floor(parsedDate.timestamp / 1000);
-
-      const timezoneSec = item.timezoneOffset
-        ? Math.floor(item.timezoneOffset / 1000)
-        : 0;
+      // Google shows an item in the item's own time zone, which can differ from this browser's.
+      const browserTimezoneOffset = -new Date(parsedDate.timestamp).getTimezoneOffset() * 60_000;
+      const timezoneOffset = item.timezoneOffset ?? browserTimezoneOffset;
+      const fileNameTimeAsUtc = Date.UTC(
+        parsedDate.year,
+        parsedDate.month - 1,
+        parsedDate.day,
+        parsedDate.hour,
+        parsedDate.minute,
+        parsedDate.second
+      );
+      // Pixel phones write UTC in PXL_ names; other names hold local time.
+      const isUtcFileName = item.fileName.startsWith('PXL_');
+      const timestampSec = Math.floor((isUtcFileName ? fileNameTimeAsUtc : fileNameTimeAsUtc - timezoneOffset) / 1000);
+      const timezoneSec = Math.floor(timezoneOffset / 1000);
 
       itemsToUpdate.push({
         dedupKey: item.dedupKey,
         timestampSec,
         timezoneSec,
         fileName: item.fileName,
-        formattedDate: formatParsedDate(parsedDate),
+        formattedDate: `${formatParsedDate(parsedDate)}${isUtcFileName ? ' UTC' : ''}`,
       });
     }
 
@@ -807,7 +818,7 @@ export default class ApiUtils {
       const info = infoByKey.get(item.mediaKey);
       const timestamp = info?.timestamp ?? item.timestamp;
       const creationTimestamp = info?.creationTimestamp ?? item.creationTimestamp;
-      const coordinates = item.geoLocation?.coordinates ?? [];
+      const coordinates = (item.geoLocation?.coordinates ?? []).map(toDecimalDegrees);
 
       return [
         item.mediaKey,
@@ -830,7 +841,7 @@ export default class ApiUtils {
         item.isArchived,
         item.isFavorite,
         item.isOwned,
-        item.geoLocation ? true : false,
+        item.geoLocation ? coordinates.length > 0 : undefined,
         item.geoLocation?.name,
         coordinates[0],
         coordinates[1],
@@ -842,7 +853,8 @@ export default class ApiUtils {
       .map((row) => row.map((value) => this.toCsvValue(value)).join(','))
       .join('\n');
 
-    this.downloadTextFile('metadata.csv', `${csv}\n`, 'text/csv');
+    // The byte order mark makes Excel read the file as UTF-8 (accents, Korean, emoji).
+    this.downloadTextFile('metadata.csv', `\uFEFF${csv}\n`, 'text/csv');
     log(`Downloaded metadata for ${mediaItems.length} items`);
   }
 }

@@ -76,10 +76,22 @@ export function parseDateFromFilename(filename: string): ParsedDate | null {
 
   for (let startIdx = 0; startIdx < sequences.length; startIdx++) {
     const result = tryParseFromSequence(sequences, startIdx);
-    if (result) return result;
+    if (result) return applyTwelveHourClock(result, baseName);
   }
 
   return null;
+}
+
+/** Reads a 12-hour time, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
+function applyTwelveHourClock(parsedDate: ParsedDate, baseName: string): ParsedDate {
+  const match = /(?<!\d)(0?[1-9]|1[0-2])[.:_-]([0-5]\d)[.:_-]([0-5]\d)[\s_]*([AP])M(?![A-Za-z])/i.exec(baseName);
+  if (!match) return parsedDate;
+
+  const hour = (parseInt(match[1], 10) % 12) + (match[4].toUpperCase() === 'P' ? 12 : 0);
+  const minute = parseInt(match[2], 10);
+  const second = parseInt(match[3], 10);
+  const { year, month, day } = parsedDate;
+  return { ...parsedDate, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
 }
 
 function tryParseFromSequence(
@@ -98,7 +110,8 @@ function tryParseFromSequence(
     const dateResult = tryParseConcatenatedFormat(firstSeq.value);
     if (dateResult && startIdx + 1 < sequences.length) {
       const nextSeq = sequences[startIdx + 1];
-      if (nextSeq.value.length === 6) {
+      // HHMMSS, or HHMMSS plus milliseconds as in PXL_20230515_143022123.jpg
+      if (nextSeq.value.length === 6 || nextSeq.value.length === 9) {
         const timeResult = tryParseTimeSequence(nextSeq.value);
         if (timeResult) {
           const fullDate = new Date(
@@ -136,8 +149,6 @@ function tryParseFromSequence(
 }
 
 function tryParseTimeSequence(digits: string): { hour: number; minute: number; second: number } | null {
-  if (digits.length !== 6) return null;
-
   const hour = parseInt(digits.substring(0, 2), 10);
   const minute = parseInt(digits.substring(2, 4), 10);
   const second = parseInt(digits.substring(4, 6), 10);
@@ -214,6 +225,8 @@ function tryParseWithSeparateComponents(
   let second = 0;
   let foundMonth = false;
   let foundDay = false;
+  let foundHour = false;
+  let foundMinute = false;
 
   let seqIdx = yearIdx + 1;
 
@@ -239,19 +252,21 @@ function tryParseWithSeparateComponents(
     const hourVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (hourVal !== null && hourVal >= 0 && hourVal <= 23) {
       hour = hourVal;
+      foundHour = true;
       seqIdx++;
     }
   }
 
-  if (seqIdx < sequences.length && hour > 0) {
+  if (foundHour && seqIdx < sequences.length) {
     const minuteVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (minuteVal !== null && minuteVal >= 0 && minuteVal <= 59) {
       minute = minuteVal;
+      foundMinute = true;
       seqIdx++;
     }
   }
 
-  if (seqIdx < sequences.length && minute > 0) {
+  if (foundMinute && seqIdx < sequences.length) {
     const secondVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (secondVal !== null && secondVal >= 0 && secondVal <= 59) {
       second = secondVal;
