@@ -317,18 +317,27 @@ export default class Core {
 
     if (filteredItems.length > 0 && filter.similarityThreshold) {
       // A photo read from two albums is one photo, not a pair of similar ones.
-      const copiesByDedupKey = new Map<string, MediaItem[]>();
+      const photoKey = (item: MediaItem): string => item.dedupKey || `mediaKey:${item.mediaKey}`;
+      const copiesByPhotoKey = new Map<string, MediaItem[]>();
       for (const item of filteredItems) {
-        const copies = copiesByDedupKey.get(item.dedupKey);
+        const copies = copiesByPhotoKey.get(photoKey(item));
         if (copies) copies.push(item);
-        else copiesByDedupKey.set(item.dedupKey, [item]);
+        else copiesByPhotoKey.set(photoKey(item), [item]);
       }
-      const similarItems = await filters.filterSimilar(this, [...copiesByDedupKey.values()].map((copies) => copies[0]), filter);
+      const onePerPhoto = [...copiesByPhotoKey.values()].map((copies) => copies.find((copy) => copy.thumb) ?? copies[0]);
+      const similarItems = await filters.filterSimilar(this, onePerPhoto, filter);
       // "Remove from album" needs the entry of every album the photo is in.
-      filteredItems = similarItems.flatMap((item) => copiesByDedupKey.get(item.dedupKey) ?? [item]);
+      filteredItems = similarItems.flatMap((item) => copiesByPhotoKey.get(photoKey(item)) ?? [item]);
     }
 
     return filteredItems;
+  }
+
+  private withoutItems(mediaItems: MediaItem[], excludedItems: MediaItem[]): MediaItem[] {
+    // An item without this key can't be recognised in the library, so it could not be protected.
+    if (excludedItems.some((item) => !item.dedupKey)) throw new Error('Google returned an item to exclude without its key');
+    const excludeKeys = new Set(excludedItems.map((item) => item.dedupKey));
+    return mediaItems.filter((mediaItem) => !excludeKeys.has(mediaItem.dedupKey));
   }
 
   async excludeAlbumItems(mediaItems: MediaItem[], filter: Filter): Promise<MediaItem[]> {
@@ -340,8 +349,7 @@ export default class Core {
     });
 
     log('Excluding album items');
-    const excludeKeys = new Set(excludedItemArrays.flat().map((item) => item.dedupKey));
-    return mediaItems.filter((mediaItem) => !excludeKeys.has(mediaItem.dedupKey));
+    return this.withoutItems(mediaItems, excludedItemArrays.flat());
   }
 
   async excludeSharedItems(mediaItems: MediaItem[]): Promise<MediaItem[]> {
@@ -353,8 +361,7 @@ export default class Core {
     });
 
     log('Excluding shared items');
-    const excludeKeys = new Set(excludedItemArrays.flat().map((item) => item.dedupKey));
-    return mediaItems.filter((mediaItem) => !excludeKeys.has(mediaItem.dedupKey));
+    return this.withoutItems(mediaItems, excludedItemArrays.flat());
   }
 
   async extendMediaItemsWithMediaInfo(mediaItems: MediaItem[]): Promise<MediaItem[]> {
@@ -393,7 +400,7 @@ export default class Core {
       lowerBoundaryDate: new Date(earliestTimestamp).toISOString(),
       higherBoundaryDate: new Date(latestTimestamp).toISOString(),
     });
-    const locationByDedupKey = new Map(libraryItems.map((item) => [item.dedupKey, item.geoLocation]));
+    const locationByDedupKey = new Map(libraryItems.filter((item) => item.dedupKey).map((item) => [item.dedupKey, item.geoLocation]));
     const itemsWithLocations = mediaItems.map((item) => ({
       ...item,
       geoLocation: item.geoLocation ?? locationByDedupKey.get(item.dedupKey),
@@ -448,7 +455,7 @@ export default class Core {
         log(`Found ${mediaPage.items.length} items`);
         mediaItems.push(...mediaPage.items);
         // With a token, the next page can start with more items of the same millisecond as the last one.
-      } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && (nextPageId ? nextPageTimestamp + 1 : nextPageTimestamp) >= lowerBoundaryDate));
+      } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp !== null && (nextPageId ? nextPageTimestamp + 1 : nextPageTimestamp) >= lowerBoundaryDate));
     } else if ((Number.isInteger(lowerBoundaryDate) || Number.isInteger(higherBoundaryDate)) && filter.intervalType === 'exclude') {
       let nextPageTimestamp: number | null = null;
       let isRestExcluded = false;

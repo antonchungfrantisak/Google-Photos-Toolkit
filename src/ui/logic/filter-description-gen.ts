@@ -177,7 +177,7 @@ function validate(filter: Filter): string | null {
   if (
     filter.lowerBoundaryDate &&
     filter.higherBoundaryDate &&
-    filter.lowerBoundaryDate >= filter.higherBoundaryDate
+    filter.lowerBoundaryDate > filter.higherBoundaryDate
   ) {
     return 'Error: Invalid Date Interval';
   }

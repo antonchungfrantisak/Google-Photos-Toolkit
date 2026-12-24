@@ -559,7 +559,7 @@
   function validate(filter) {
       if (filter.lowerBoundaryDate &&
           filter.higherBoundaryDate &&
-          filter.lowerBoundaryDate >= filter.higherBoundaryDate) {
+          filter.lowerBoundaryDate > filter.higherBoundaryDate) {
           return 'Error: Invalid Date Interval';
       }
       const lo = parseSize(filter.lowerBoundarySize);
@@ -1948,8 +1948,13 @@
       log(`Item count after filtering: ${result.length}`);
       return result;
   }
-  /** Converts a latitude/longitude pair. Both use the same unit, so one value above 360 shows that both are scaled. */
+  /**
+   * Converts a latitude/longitude pair; an incomplete pair gives an empty list.
+   * Both use the same unit, so one value above 360 shows that both are scaled.
+   */
   function toDecimalDegrees(coordinates) {
+      if (coordinates.length < 2 || !coordinates.every(Number.isFinite))
+          return [];
       const isScaled = coordinates.some((coordinate) => Math.abs(coordinate) > 360);
       return isScaled ? coordinates.map((coordinate) => coordinate / 1e7) : coordinates;
   }
@@ -1975,6 +1980,8 @@
               if (!coords?.length)
                   return false;
               const [lat, lng] = toDecimalDegrees(coords);
+              if (lat === undefined || lng === undefined)
+                  return false;
               if (lat < south || lat > north)
                   return false;
               // Handle boxes that cross the antimeridian (west > east)
@@ -2400,6 +2407,7 @@
    * This is separator-agnostic, meaning any non-digit characters between
    * numbers are ignored (e.g., "2023-05-15", "20230515", "2023_05_15" all work).
    *
+   * A time counts only next to the date: a later one can be when the file was printed or exported.
    */
   function extractDigitSequences(str) {
       const sequences = [];
@@ -2423,13 +2431,9 @@
           return false;
       if (second < 0 || second > 59)
           return false;
-      const date = new Date(year, month - 1, day, hour, minute, second);
-      return (date.getFullYear() === year &&
-          date.getMonth() === month - 1 &&
-          date.getDate() === day &&
-          date.getHours() === hour &&
-          date.getMinutes() === minute &&
-          date.getSeconds() === second);
+      // Checked in UTC: this browser's summer time must not reject a time that exists elsewhere.
+      const date = new Date(Date.UTC(year, month - 1, day));
+      return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
   }
   /**
    * Parse a date from a filename using exiftool's sequential digit extraction approach.
@@ -2445,35 +2449,72 @@
    */
   function parseDateFromFilename(filename) {
       // A copy number, e.g. "(12)" in "2023-05-15 14.30 (12).jpg", is not part of the time.
-      const baseName = filename.replace(/^.*[\\/]/, '').replace(/\s*\(\d{1,3}\)(?=\.[^.]*$|$)/, '');
-      const twelveHourResult = tryParseTwelveHourTime(baseName);
+      const baseName = filename.replace(/^.*[\\/]/, '').replace(/(?:\s*\(\d{1,3}\))+(?=\.[^.]*$|$)/, '');
       const sequences = extractDigitSequences(baseName);
       if (sequences.length === 0)
           return null;
       for (let startIdx = 0; startIdx < sequences.length; startIdx++) {
-          const result = tryParseFromSequence(sequences, startIdx);
-          if (!result)
-              continue;
-          const isSameDay = twelveHourResult?.year === result.year && twelveHourResult.month === result.month && twelveHourResult.day === result.day;
-          return isSameDay ? twelveHourResult : result;
+          const result = tryParseDateWithTime(baseName, sequences[startIdx].index) ?? tryParseFromSequence(sequences, startIdx);
+          if (result)
+              return result;
       }
-      return twelveHourResult;
+      return null;
   }
-  /** Reads a 12-hour time directly after the date, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
-  function tryParseTwelveHourTime(baseName) {
-      const datePattern = /(?<!\d)(\d{4})[._-]?(\d{2})[._-]?(\d{2})/.source;
-      const timePattern = /(0?[1-9]|1[0-2])(?:[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?)?[\s_]*([AP])M(?![A-Za-z])/.source;
-      const match = new RegExp(`${datePattern}[\\s_.,-]+(?:at[\\s_]+)?${timePattern}`, 'i').exec(baseName);
-      if (!match)
-          return null;
-      const [year, month, day] = match.slice(1, 4).map(Number);
-      const hour = (Number(match[4]) % 12) + (match[7].toUpperCase() === 'P' ? 12 : 0);
-      const minute = Number(match[5] ?? 0);
-      const second = Number(match[6] ?? 0);
-      if (!isValidDate(year, month, day, hour, minute, second))
-          return null;
-      return { year, month, day, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
+  const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+at[\s_]+|[\s_.,-]+|(T))?/iy;
+  const SEPARATED_TIME = /(\d{1,2})[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?(?!\d)/y;
+  const COMPACT_TIME = /(\d{2})([0-5]\d)([0-5]\d)(?:\d{3})?(?!\d)/y;
+  const COMPACT_HOUR_AND_MINUTE = /(\d{2})([0-5]\d)(?!\d)/y;
+  const HOUR_ONLY = /(\d{1,2})(?!\d)/y;
+  const TWELVE_HOUR_MARK = /[\s_]*([AP])M(?![A-Za-z])/iy;
+  const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
+  function matchAt(pattern, text, index) {
+      pattern.lastIndex = index;
+      return pattern.exec(text);
   }
+  /**
+   * Reads a date at `startIndex` with a time directly after it, e.g. "2023-05-15 at 2.30.22 PM",
+   * "20230515_143022123" or "2023-05-15T14-30-22Z". Returns null if there is no such time.
+   */
+  function tryParseDateWithTime(baseName, startIndex) {
+      const dateMatch = matchAt(DATE_AND_SEPARATOR, baseName, startIndex);
+      if (!dateMatch)
+          return null;
+      const timeIndex = startIndex + dateMatch[0].length;
+      const hasDateTimeMark = dateMatch[4] !== undefined;
+      for (const timePattern of [SEPARATED_TIME, COMPACT_TIME, COMPACT_HOUR_AND_MINUTE, HOUR_ONLY]) {
+          const timeMatch = matchAt(timePattern, baseName, timeIndex);
+          if (!timeMatch)
+              continue;
+          const timeEnd = timeIndex + timeMatch[0].length;
+          const halfOfDay = matchAt(TWELVE_HOUR_MARK, baseName, timeEnd)?.[1].toUpperCase();
+          const isUtc = matchAt(UTC_MARK, baseName, timeEnd) !== null;
+          // "0042" in IMG_20230515_0042 is a counter and a lone number can be anything: these need a mark.
+          if (timePattern === COMPACT_HOUR_AND_MINUTE && !hasDateTimeMark && !isUtc && !halfOfDay)
+              continue;
+          if ((timePattern === HOUR_ONLY || timeMatch[1].length === 1) && !halfOfDay)
+              continue;
+          let hour = Number(timeMatch[1]);
+          // Some phones add AM/PM to a 24-hour time; "14.30 PM" stays 14.30.
+          if (halfOfDay && hour >= 1 && hour <= 12)
+              hour = (hour % 12) + (halfOfDay === 'P' ? 12 : 0);
+          const [year, month, day] = dateMatch.slice(1, 4).map(Number);
+          const minute = Number(timeMatch[2] ?? 0);
+          const second = Number(timeMatch[3] ?? 0);
+          if (!isValidDate(year, month, day, hour, minute, second))
+              continue;
+          const timestamp = new Date(year, month - 1, day, hour, minute, second).getTime();
+          return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}) };
+      }
+      return null;
+  }
+  /** True if at most `maxLength` characters separate a number from the one before it. */
+  function isNextTo(sequences, sequenceIdx, maxLength) {
+      const previous = sequences[sequenceIdx - 1];
+      return sequences[sequenceIdx].index - (previous.index + previous.value.length) <= maxLength;
+  }
+  /** " at " and " um " still connect a date and a time; a longer text does not. */
+  const MAX_GAP_AFTER_DATE = 4;
+  const MAX_GAP_IN_TIME = 2;
   function tryParseFromSequence(sequences, startIdx) {
       const firstSeq = sequences[startIdx];
       // Case 1: First sequence is exactly 4 digits (year)
@@ -2486,7 +2527,7 @@
           if (dateResult && startIdx + 1 < sequences.length) {
               const nextSeq = sequences[startIdx + 1];
               // HHMMSS, or HHMMSS plus milliseconds as in PXL_20230515_143022123.jpg
-              if (nextSeq.value.length === 6 || nextSeq.value.length === 9) {
+              if ((nextSeq.value.length === 6 || nextSeq.value.length === 9) && isNextTo(sequences, startIdx + 1, MAX_GAP_AFTER_DATE)) {
                   const timeResult = tryParseTimeSequence(nextSeq.value);
                   if (timeResult) {
                       const fullDate = new Date(dateResult.year, dateResult.month - 1, dateResult.day, timeResult.hour, timeResult.minute, timeResult.second);
@@ -2598,7 +2639,7 @@
               seqIdx++;
           }
       }
-      if (foundDay && seqIdx < sequences.length) {
+      if (foundDay && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_AFTER_DATE)) {
           const hourVal = extractTwoDigitValue(sequences[seqIdx].value);
           if (hourVal !== null && hourVal >= 0 && hourVal <= 23) {
               hour = hourVal;
@@ -2606,7 +2647,7 @@
               seqIdx++;
           }
       }
-      if (foundHour && seqIdx < sequences.length) {
+      if (foundHour && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_IN_TIME)) {
           const minuteVal = extractTwoDigitValue(sequences[seqIdx].value);
           if (minuteVal !== null && minuteVal >= 0 && minuteVal <= 59) {
               minute = minuteVal;
@@ -2614,7 +2655,7 @@
               seqIdx++;
           }
       }
-      if (foundMinute && seqIdx < sequences.length) {
+      if (foundMinute && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_IN_TIME)) {
           const secondVal = extractTwoDigitValue(sequences[seqIdx].value);
           if (secondVal !== null && secondVal >= 0 && secondVal <= 59) {
               second = secondVal;
@@ -2962,12 +3003,12 @@
           return await this.getAllMediaInAlbum(sharedLinkId);
       }
       async getAllMediaInAlbum(albumMediaKey) {
-          // An empty album still has a key. An answer without key and items is no album:
-          // reading it as empty would exclude nothing, and the action would hit those items.
+          // An empty album still has a key and an item count of 0. Reading any other answer
+          // without items as an empty album would exclude nothing, and the action would hit its items.
           const getAlbumPage = async (mediaKey, pageId) => {
               const page = await this.api.getAlbumPage(mediaKey, pageId);
-              if (!pageId && !page?.mediaKey && !page?.nextPageId && !page?.items?.length) {
-                  throw new Error('Google returned no data for an album. Nothing was changed.');
+              if (!pageId && !page?.nextPageId && !page?.items?.length && (!page?.mediaKey || page.itemCount)) {
+                  throw new Error('Google returned no data for an album');
               }
               return page;
           };
@@ -3242,7 +3283,7 @@
                   continue;
               const fileNameTimeAsUtc = Date.UTC(parsedDate.year, parsedDate.month - 1, parsedDate.day, parsedDate.hour, parsedDate.minute, parsedDate.second);
               // Pixel phones write UTC in PXL_ names, and a Z after the time means UTC; other names hold local time.
-              const isUtcFileName = /^PXL_|\d{2}[.:_-]?\d{2}Z(?![A-Za-z0-9])/i.test(item.fileName);
+              const isUtcFileName = parsedDate.isUtc === true || /^PXL_/i.test(item.fileName);
               // Google shows an item in the item's own time zone, which can differ from this browser's.
               // In the browser's zone, take the offset of the new date: summer time may differ from the old one.
               let timezoneOffset = item.timezoneOffset ?? null;
@@ -3684,19 +3725,28 @@
           }
           if (filteredItems.length > 0 && filter.similarityThreshold) {
               // A photo read from two albums is one photo, not a pair of similar ones.
-              const copiesByDedupKey = new Map();
+              const photoKey = (item) => item.dedupKey || `mediaKey:${item.mediaKey}`;
+              const copiesByPhotoKey = new Map();
               for (const item of filteredItems) {
-                  const copies = copiesByDedupKey.get(item.dedupKey);
+                  const copies = copiesByPhotoKey.get(photoKey(item));
                   if (copies)
                       copies.push(item);
                   else
-                      copiesByDedupKey.set(item.dedupKey, [item]);
+                      copiesByPhotoKey.set(photoKey(item), [item]);
               }
-              const similarItems = await filterSimilar(this, [...copiesByDedupKey.values()].map((copies) => copies[0]), filter);
+              const onePerPhoto = [...copiesByPhotoKey.values()].map((copies) => copies.find((copy) => copy.thumb) ?? copies[0]);
+              const similarItems = await filterSimilar(this, onePerPhoto, filter);
               // "Remove from album" needs the entry of every album the photo is in.
-              filteredItems = similarItems.flatMap((item) => copiesByDedupKey.get(item.dedupKey) ?? [item]);
+              filteredItems = similarItems.flatMap((item) => copiesByPhotoKey.get(photoKey(item)) ?? [item]);
           }
           return filteredItems;
+      }
+      withoutItems(mediaItems, excludedItems) {
+          // An item without this key can't be recognised in the library, so it could not be protected.
+          if (excludedItems.some((item) => !item.dedupKey))
+              throw new Error('Google returned an item to exclude without its key');
+          const excludeKeys = new Set(excludedItems.map((item) => item.dedupKey));
+          return mediaItems.filter((mediaItem) => !excludeKeys.has(mediaItem.dedupKey));
       }
       async excludeAlbumItems(mediaItems, filter) {
           const albumMediaKeys = Array.isArray(filter.albumsExclude) ? filter.albumsExclude : [filter.albumsExclude ?? ''];
@@ -3705,8 +3755,7 @@
               return await this.apiUtils.getAllMediaInAlbum(albumMediaKey);
           });
           log('Excluding album items');
-          const excludeKeys = new Set(excludedItemArrays.flat().map((item) => item.dedupKey));
-          return mediaItems.filter((mediaItem) => !excludeKeys.has(mediaItem.dedupKey));
+          return this.withoutItems(mediaItems, excludedItemArrays.flat());
       }
       async excludeSharedItems(mediaItems) {
           log('Getting shared links items to exclude');
@@ -3715,8 +3764,7 @@
               return await this.apiUtils.getAllMediaInSharedLink(sharedLink.linkId);
           });
           log('Excluding shared items');
-          const excludeKeys = new Set(excludedItemArrays.flat().map((item) => item.dedupKey));
-          return mediaItems.filter((mediaItem) => !excludeKeys.has(mediaItem.dedupKey));
+          return this.withoutItems(mediaItems, excludedItemArrays.flat());
       }
       async extendMediaItemsWithMediaInfo(mediaItems) {
           const mediaInfoData = await this.apiUtils.getBatchMediaInfoChunked(mediaItems);
@@ -3752,7 +3800,7 @@
               lowerBoundaryDate: new Date(earliestTimestamp).toISOString(),
               higherBoundaryDate: new Date(latestTimestamp).toISOString(),
           });
-          const locationByDedupKey = new Map(libraryItems.map((item) => [item.dedupKey, item.geoLocation]));
+          const locationByDedupKey = new Map(libraryItems.filter((item) => item.dedupKey).map((item) => [item.dedupKey, item.geoLocation]));
           const itemsWithLocations = mediaItems.map((item) => ({
               ...item,
               geoLocation: item.geoLocation ?? locationByDedupKey.get(item.dedupKey),
@@ -3806,7 +3854,7 @@
                   log(`Found ${mediaPage.items.length} items`);
                   mediaItems.push(...mediaPage.items);
                   // With a token, the next page can start with more items of the same millisecond as the last one.
-              } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && (nextPageId ? nextPageTimestamp + 1 : nextPageTimestamp) >= lowerBoundaryDate));
+              } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp !== null && (nextPageId ? nextPageTimestamp + 1 : nextPageTimestamp) >= lowerBoundaryDate));
           }
           else if ((Number.isInteger(lowerBoundaryDate) || Number.isInteger(higherBoundaryDate)) && filter.intervalType === 'exclude') {
               let nextPageTimestamp = null;

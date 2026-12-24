@@ -12,6 +12,7 @@
  * This is separator-agnostic, meaning any non-digit characters between
  * numbers are ignored (e.g., "2023-05-15", "20230515", "2023_05_15" all work).
  *
+ * A time counts only next to the date: a later one can be when the file was printed or exported.
  */
 
 export interface ParsedDate {
@@ -22,6 +23,8 @@ export interface ParsedDate {
   hour: number;
   minute: number;
   second: number;
+  /** The name says that its time is UTC (a Z after the time). */
+  isUtc?: true;
 }
 
 function extractDigitSequences(str: string): Array<{ value: string; index: number }> {
@@ -44,15 +47,9 @@ function isValidDate(year: number, month: number, day: number, hour: number, min
   if (minute < 0 || minute > 59) return false;
   if (second < 0 || second > 59) return false;
 
-  const date = new Date(year, month - 1, day, hour, minute, second);
-  return (
-    date.getFullYear() === year &&
-    date.getMonth() === month - 1 &&
-    date.getDate() === day &&
-    date.getHours() === hour &&
-    date.getMinutes() === minute &&
-    date.getSeconds() === second
-  );
+  // Checked in UTC: this browser's summer time must not reject a time that exists elsewhere.
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 /**
@@ -69,37 +66,75 @@ function isValidDate(year: number, month: number, day: number, hour: number, min
  */
 export function parseDateFromFilename(filename: string): ParsedDate | null {
   // A copy number, e.g. "(12)" in "2023-05-15 14.30 (12).jpg", is not part of the time.
-  const baseName = filename.replace(/^.*[\\/]/, '').replace(/\s*\(\d{1,3}\)(?=\.[^.]*$|$)/, '');
+  const baseName = filename.replace(/^.*[\\/]/, '').replace(/(?:\s*\(\d{1,3}\))+(?=\.[^.]*$|$)/, '');
 
-  const twelveHourResult = tryParseTwelveHourTime(baseName);
   const sequences = extractDigitSequences(baseName);
 
   if (sequences.length === 0) return null;
 
   for (let startIdx = 0; startIdx < sequences.length; startIdx++) {
-    const result = tryParseFromSequence(sequences, startIdx);
-    if (!result) continue;
-    const isSameDay = twelveHourResult?.year === result.year && twelveHourResult.month === result.month && twelveHourResult.day === result.day;
-    return isSameDay ? twelveHourResult : result;
+    const result = tryParseDateWithTime(baseName, sequences[startIdx].index) ?? tryParseFromSequence(sequences, startIdx);
+    if (result) return result;
   }
 
-  return twelveHourResult;
+  return null;
 }
 
-/** Reads a 12-hour time directly after the date, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
-function tryParseTwelveHourTime(baseName: string): ParsedDate | null {
-  const datePattern = /(?<!\d)(\d{4})[._-]?(\d{2})[._-]?(\d{2})/.source;
-  const timePattern = /(0?[1-9]|1[0-2])(?:[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?)?[\s_]*([AP])M(?![A-Za-z])/.source;
-  const match = new RegExp(`${datePattern}[\\s_.,-]+(?:at[\\s_]+)?${timePattern}`, 'i').exec(baseName);
-  if (!match) return null;
+const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+at[\s_]+|[\s_.,-]+|(T))?/iy;
+const SEPARATED_TIME = /(\d{1,2})[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?(?!\d)/y;
+const COMPACT_TIME = /(\d{2})([0-5]\d)([0-5]\d)(?:\d{3})?(?!\d)/y;
+const COMPACT_HOUR_AND_MINUTE = /(\d{2})([0-5]\d)(?!\d)/y;
+const HOUR_ONLY = /(\d{1,2})(?!\d)/y;
+const TWELVE_HOUR_MARK = /[\s_]*([AP])M(?![A-Za-z])/iy;
+const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
 
-  const [year, month, day] = match.slice(1, 4).map(Number);
-  const hour = (Number(match[4]) % 12) + (match[7].toUpperCase() === 'P' ? 12 : 0);
-  const minute = Number(match[5] ?? 0);
-  const second = Number(match[6] ?? 0);
-  if (!isValidDate(year, month, day, hour, minute, second)) return null;
-  return { year, month, day, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
+function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
+  pattern.lastIndex = index;
+  return pattern.exec(text);
 }
+
+/**
+ * Reads a date at `startIndex` with a time directly after it, e.g. "2023-05-15 at 2.30.22 PM",
+ * "20230515_143022123" or "2023-05-15T14-30-22Z". Returns null if there is no such time.
+ */
+function tryParseDateWithTime(baseName: string, startIndex: number): ParsedDate | null {
+  const dateMatch = matchAt(DATE_AND_SEPARATOR, baseName, startIndex);
+  if (!dateMatch) return null;
+  const timeIndex = startIndex + dateMatch[0].length;
+  const hasDateTimeMark = dateMatch[4] !== undefined;
+
+  for (const timePattern of [SEPARATED_TIME, COMPACT_TIME, COMPACT_HOUR_AND_MINUTE, HOUR_ONLY]) {
+    const timeMatch = matchAt(timePattern, baseName, timeIndex);
+    if (!timeMatch) continue;
+    const timeEnd = timeIndex + timeMatch[0].length;
+    const halfOfDay = matchAt(TWELVE_HOUR_MARK, baseName, timeEnd)?.[1].toUpperCase();
+    const isUtc = matchAt(UTC_MARK, baseName, timeEnd) !== null;
+    // "0042" in IMG_20230515_0042 is a counter and a lone number can be anything: these need a mark.
+    if (timePattern === COMPACT_HOUR_AND_MINUTE && !hasDateTimeMark && !isUtc && !halfOfDay) continue;
+    if ((timePattern === HOUR_ONLY || timeMatch[1].length === 1) && !halfOfDay) continue;
+
+    let hour = Number(timeMatch[1]);
+    // Some phones add AM/PM to a 24-hour time; "14.30 PM" stays 14.30.
+    if (halfOfDay && hour >= 1 && hour <= 12) hour = (hour % 12) + (halfOfDay === 'P' ? 12 : 0);
+    const [year, month, day] = dateMatch.slice(1, 4).map(Number);
+    const minute = Number(timeMatch[2] ?? 0);
+    const second = Number(timeMatch[3] ?? 0);
+    if (!isValidDate(year, month, day, hour, minute, second)) continue;
+    const timestamp = new Date(year, month - 1, day, hour, minute, second).getTime();
+    return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}) };
+  }
+  return null;
+}
+
+/** True if at most `maxLength` characters separate a number from the one before it. */
+function isNextTo(sequences: Array<{ value: string; index: number }>, sequenceIdx: number, maxLength: number): boolean {
+  const previous = sequences[sequenceIdx - 1];
+  return sequences[sequenceIdx].index - (previous.index + previous.value.length) <= maxLength;
+}
+
+/** " at " and " um " still connect a date and a time; a longer text does not. */
+const MAX_GAP_AFTER_DATE = 4;
+const MAX_GAP_IN_TIME = 2;
 
 function tryParseFromSequence(
   sequences: Array<{ value: string; index: number }>,
@@ -118,7 +153,7 @@ function tryParseFromSequence(
     if (dateResult && startIdx + 1 < sequences.length) {
       const nextSeq = sequences[startIdx + 1];
       // HHMMSS, or HHMMSS plus milliseconds as in PXL_20230515_143022123.jpg
-      if (nextSeq.value.length === 6 || nextSeq.value.length === 9) {
+      if ((nextSeq.value.length === 6 || nextSeq.value.length === 9) && isNextTo(sequences, startIdx + 1, MAX_GAP_AFTER_DATE)) {
         const timeResult = tryParseTimeSequence(nextSeq.value);
         if (timeResult) {
           const fullDate = new Date(
@@ -255,7 +290,7 @@ function tryParseWithSeparateComponents(
     }
   }
 
-  if (foundDay && seqIdx < sequences.length) {
+  if (foundDay && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_AFTER_DATE)) {
     const hourVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (hourVal !== null && hourVal >= 0 && hourVal <= 23) {
       hour = hourVal;
@@ -264,7 +299,7 @@ function tryParseWithSeparateComponents(
     }
   }
 
-  if (foundHour && seqIdx < sequences.length) {
+  if (foundHour && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_IN_TIME)) {
     const minuteVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (minuteVal !== null && minuteVal >= 0 && minuteVal <= 59) {
       minute = minuteVal;
@@ -273,7 +308,7 @@ function tryParseWithSeparateComponents(
     }
   }
 
-  if (foundMinute && seqIdx < sequences.length) {
+  if (foundMinute && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_IN_TIME)) {
     const secondVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (secondVal !== null && secondVal >= 0 && secondVal <= 59) {
       second = secondVal;

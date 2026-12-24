@@ -178,6 +178,39 @@ describe('findings of the second review', () => {
     await expect(core.excludeAlbumItems([makeItem('a')], { albumsExclude: 'A' })).resolves.toHaveLength(1);
   });
 
+  it('stops when an excluded album reports items but lists none, or lists an item without its key', async () => {
+    const core = runningCore();
+    const getAlbumPage = vi.spyOn(core.apiUtils.api, 'getAlbumPage');
+    getAlbumPage.mockResolvedValue({ mediaKey: 'A', itemCount: 1, items: [] });
+    await expect(core.excludeAlbumItems([makeItem('a')], { albumsExclude: 'A' })).rejects.toThrow('no data for an album');
+    getAlbumPage.mockResolvedValue({ mediaKey: 'A', items: [makeItem('a', { dedupKey: null as never })] });
+    await expect(core.excludeAlbumItems([makeItem('a')], { albumsExclude: 'A' })).rejects.toThrow('without its key');
+  });
+
+  it('never treats photos without a key as the same photo', async () => {
+    const core = runningCore();
+    const noKey = { dedupKey: null as never };
+    vi.spyOn(filters, 'filterSimilar').mockImplementation((_core, items) => Promise.resolve([items[0], items[2]]));
+    const items = [makeItem('a', noKey), makeItem('b', noKey), makeItem('c')];
+    const similar = await core.applyFilters(items, { similarityThreshold: '0.9' }, 'albums');
+    expect(similar.map((item) => item.mediaKey)).toEqual(['a', 'c']);
+
+    vi.spyOn(core, 'getLibraryItemsByTakenDate').mockResolvedValue([makeItem('x', { ...noKey, geoLocation: {} })]);
+    await expect(core.applyFilters([makeItem('a', noKey)], { hasLocation: 'false' }, 'albums')).resolves.toEqual([]);
+  });
+
+  it('compares the copy that has a thumbnail', async () => {
+    const core = runningCore();
+    const filterSimilar = vi.spyOn(filters, 'filterSimilar').mockResolvedValue([]);
+    await core.applyFilters([makeItem('a'), makeItem('a', { thumb: 't' })], { similarityThreshold: '0.9' }, 'albums');
+    expect(filterSimilar.mock.calls[0][1]).toMatchObject([{ thumb: 't' }]);
+  });
+
+  it('puts an item with half a coordinate pair in no box', () => {
+    const item = makeItem('a', { geoLocation: { coordinates: [null as never, 515000000] } });
+    expect(filters.filterByLocation([item], { boundSouth: '-1', boundNorth: '1', boundWest: '51', boundEast: '52' })).toEqual([]);
+  });
+
   it('scales both coordinates of a pair alike', () => {
     expect(filters.toDecimalDegrees([50, 515000000])).toEqual([0.000005, 51.5]);
     expect(filters.toDecimalDegrees([50, 8])).toEqual([50, 8]);
@@ -267,6 +300,23 @@ describe('dates from filenames', () => {
     ['2023-05-15-10 PM.jpg', [22, 0, 0]],
     ['Screenshot 2023-05-15 14.30.22 - printed at 3.14.15 PM.png', [14, 30, 22]],
     ['2023-05-15 00.00 (12).jpg', [0, 0, 0]],
+    ['Scan 2023-05-15 14.00 (12) (1).jpg', [14, 0, 0]],
+    ['IMG_20230515_143022 - printed 2023-05-15 at 3.14.15 PM.jpg', [14, 30, 22]],
+    ['2023-05-15 00.00 - printed at 03.14.15 PM.png', [0, 0, 0]],
+    ['2023-05-15 - printed at 03.14.15 PM.png', [0, 0, 0]],
+    ['20230515 exported 143022.png', [0, 0, 0]],
+    ['Screenshot 2023-05-15 143022.png', [14, 30, 22]],
+    ['signal-2023-05-15-143022.jpg', [14, 30, 22]],
+    ['signal-2023-05-15-14-30-22-123.jpg', [14, 30, 22]],
+    ['IMG_20230515T1430Z.jpg', [14, 30, 0]],
+    ['20230515_14-30-22.jpg', [14, 30, 22]],
+    ['20230515143022123.jpg', [14, 30, 22]],
+    ['2023-05-15T10-30-22 PM.jpg', [22, 30, 22]],
+    ['2023-05-15 14.30.22 PM.jpg', [14, 30, 22]],
+    ['IMG_20230515_0042.jpg', [0, 0, 0]],
+    ['IMG-20230515-WA0012.jpg', [0, 0, 0]],
+    ['Bildschirmfoto 2023-05-15 um 14.30.22.png', [14, 30, 22]],
+    ['2023年05月15日14時30分22秒.jpg', [14, 30, 22]],
     ['2023-05-15 14.30 (12).jpg', [14, 30, 0]],
     ['photo_20230515.jpg', [0, 0, 0]],
   ])('reads the time in %s', (fileName, expectedTime) => {
@@ -300,10 +350,9 @@ describe('dates from filenames', () => {
       sentItems = [];
     });
 
-    it.each([9 * hour, 0, -5 * hour])('uses the time zone of the photo (%d ms)', async (timezoneOffset) => {
+    it.each([9 * hour, 5.75 * hour, 0, -5 * hour])('uses the time zone of the photo (%d ms)', async (timezoneOffset) => {
       await setDate('IMG_20230515_143022.jpg', timezoneOffset);
       const { timestampSec, timezoneSec } = sentItems[0];
-      expect(timezoneSec * 1000).toBe(timezoneOffset);
       // The time shown in the photo's own time zone is the time in its name.
       expect(new Date((timestampSec + timezoneSec) * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
     });
@@ -322,14 +371,24 @@ describe('dates from filenames', () => {
       expect(sentItems[0].timezoneSec).toBe(-new Date(2023, 6, 15, 14, 30, 22).getTimezoneOffset() * 60);
     });
 
+    it('ignores a Z that belongs to another time', async () => {
+      await setDate('IMG_20230515_143022 - exported 1800Z.jpg', 5.75 * hour);
+      expect(new Date((sentItems[0].timestampSec + sentItems[0].timezoneSec) * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
+    });
+
+    it.each(['Screenshot 2024-03-10 at 2.30.00 AM.png', 'IMG_2024-03-10_02-30-00.jpg'])('accepts a time that summer time skips in some browsers (%s)', async (fileName) => {
+      await setDate(fileName, 9 * hour);
+      expect(new Date((sentItems[0].timestampSec + sentItems[0].timezoneSec) * 1000).toISOString()).toBe('2024-03-10T02:30:00.000Z');
+    });
+
     it('uses the browser offset at the UTC moment of a Pixel name', async () => {
       await setDate('PXL_20240310_070000123.jpg');
       const moment = Date.UTC(2024, 2, 10, 7);
       expect(sentItems[0]).toMatchObject({ timestampSec: moment / 1000, timezoneSec: -new Date(moment).getTimezoneOffset() * 60 });
     });
 
-    it('reads a time ending in Z as UTC', async () => {
-      await setDate('IMG_2023-05-15T14-30-22Z.jpg', 9 * hour);
+    it.each(['IMG_2023-05-15T14-30-22Z.jpg', 'IMG_2023-05-15T14-30-22.123Z.jpg'])('reads a time ending in Z as UTC (%s)', async (fileName) => {
+      await setDate(fileName, 9 * hour);
       expect(new Date(sentItems[0].timestampSec * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
     });
 

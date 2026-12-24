@@ -141,8 +141,12 @@ export function filterFavorite(mediaItems: MediaItem[], filter: Filter): MediaIt
   return result;
 }
 
-/** Converts a latitude/longitude pair. Both use the same unit, so one value above 360 shows that both are scaled. */
+/**
+ * Converts a latitude/longitude pair; an incomplete pair gives an empty list.
+ * Both use the same unit, so one value above 360 shows that both are scaled.
+ */
 export function toDecimalDegrees(coordinates: number[]): number[] {
+  if (coordinates.length < 2 || !coordinates.every(Number.isFinite)) return [];
   const isScaled = coordinates.some((coordinate) => Math.abs(coordinate) > 360);
   return isScaled ? coordinates.map((coordinate) => coordinate / 1e7) : coordinates;
 }
@@ -169,6 +173,7 @@ export function filterByLocation(mediaItems: MediaItem[], filter: Filter): Media
       const coords = item.geoLocation?.coordinates;
       if (!coords?.length) return false;
       const [lat, lng] = toDecimalDegrees(coords);
+      if (lat === undefined || lng === undefined) return false;
       if (lat < south || lat > north) return false;
       // Handle boxes that cross the antimeridian (west > east)
       if (west <= east) {

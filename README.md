@@ -25,7 +25,7 @@ Tampermonkey then updates the script from this repository.
 ### 3.4.0
 
 - **Location filter:** "No Location" also matched photos that have a location when the source was Search, Favorites, Albums, Shared or "Date Uploaded", because Google leaves the location out of those lists. The script now looks it up in the library. Items whose location stays unknown match neither choice.
-- **Date from Name:** keeps the time in names such as `PXL_20230515_143022123.jpg`, in times just after midnight and in AM/PM names, ignores copy numbers such as "(12)", and uses the photo's own time zone instead of the browser's.
+- **Date from Name:** keeps the time in names such as `PXL_20230515_143022123.jpg`, in times just after midnight and in AM/PM names. It reads only the time next to the date, ignores copy numbers such as "(12)", and uses the photo's own time zone instead of the browser's.
 - **Date interval:** a reversed interval with "Exclude" matched the whole library. It now stops with an error.
 - **Exclude Albums and Exclude Shared:** if Google returns no data for an album, the task stops. Before, it treated the album as empty and excluded nothing.
 - **Similarity:** a photo that is in two selected albums no longer counts as its own duplicate, and one unreadable thumbnail no longer ends the task.

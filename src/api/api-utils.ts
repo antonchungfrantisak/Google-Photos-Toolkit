@@ -400,12 +400,12 @@ export default class ApiUtils {
   }
 
   async getAllMediaInAlbum(albumMediaKey: string): Promise<MediaItem[]> {
-    // An empty album still has a key. An answer without key and items is no album:
-    // reading it as empty would exclude nothing, and the action would hit those items.
+    // An empty album still has a key and an item count of 0. Reading any other answer
+    // without items as an empty album would exclude nothing, and the action would hit its items.
     const getAlbumPage = async (mediaKey: string, pageId?: string): Promise<PaginatedPage<MediaItem>> => {
       const page = await this.api.getAlbumPage(mediaKey, pageId);
-      if (!pageId && !page?.mediaKey && !page?.nextPageId && !page?.items?.length) {
-        throw new Error('Google returned no data for an album. Nothing was changed.');
+      if (!pageId && !page?.nextPageId && !page?.items?.length && (!page?.mediaKey || page.itemCount)) {
+        throw new Error('Google returned no data for an album');
       }
       return page;
     };
@@ -745,7 +745,7 @@ export default class ApiUtils {
         parsedDate.second
       );
       // Pixel phones write UTC in PXL_ names, and a Z after the time means UTC; other names hold local time.
-      const isUtcFileName = /^PXL_|\d{2}[.:_-]?\d{2}Z(?![A-Za-z0-9])/i.test(item.fileName);
+      const isUtcFileName = parsedDate.isUtc === true || /^PXL_/i.test(item.fileName);
       // Google shows an item in the item's own time zone, which can differ from this browser's.
       // In the browser's zone, take the offset of the new date: summer time may differ from the old one.
       let timezoneOffset = item.timezoneOffset ?? null;
