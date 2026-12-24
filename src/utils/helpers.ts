@@ -36,21 +36,21 @@ export async function mapWithConcurrency<T, R>(
 ): Promise<R[]> {
   const mappedItems = new Array<R>(items.length);
   let nextIndex = 0;
-  let hasFailed = false;
+  const failures: unknown[] = [];
   const runWorker = async (): Promise<void> => {
-    while (nextIndex < items.length && !hasFailed) {
+    while (nextIndex < items.length && failures.length === 0) {
       const index = nextIndex++;
       try {
         mappedItems[index] = await mapItem(items[index]);
       } catch (error) {
-        hasFailed = true;
-        throw error;
+        failures.push(error);
       }
     }
   };
   // Without a valid limit, read one at a time: no worker at all would return an empty list.
   const workerCount = maxConcurrent >= 1 ? Math.min(maxConcurrent, items.length) : 1;
-  await allOrFirstError(Array.from({ length: workerCount }, runWorker));
+  await Promise.all(Array.from({ length: workerCount }, runWorker));
+  if (failures.length > 0) throw failures[0];
   return mappedItems;
 }
 

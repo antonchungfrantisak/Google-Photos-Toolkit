@@ -317,8 +317,15 @@ export default class Core {
 
     if (filteredItems.length > 0 && filter.similarityThreshold) {
       // A photo read from two albums is one photo, not a pair of similar ones.
-      const itemsByDedupKey = new Map(filteredItems.map((item) => [item.dedupKey, item]));
-      filteredItems = await filters.filterSimilar(this, [...itemsByDedupKey.values()], filter);
+      const copiesByDedupKey = new Map<string, MediaItem[]>();
+      for (const item of filteredItems) {
+        const copies = copiesByDedupKey.get(item.dedupKey);
+        if (copies) copies.push(item);
+        else copiesByDedupKey.set(item.dedupKey, [item]);
+      }
+      const similarItems = await filters.filterSimilar(this, [...copiesByDedupKey.values()].map((copies) => copies[0]), filter);
+      // "Remove from album" needs the entry of every album the photo is in.
+      filteredItems = similarItems.flatMap((item) => copiesByDedupKey.get(item.dedupKey) ?? [item]);
     }
 
     return filteredItems;
@@ -373,9 +380,12 @@ export default class Core {
     let earliestTimestamp = Infinity;
     let latestTimestamp = -Infinity;
     for (const { timestamp } of itemsWithoutLocationInfo) {
+      if (!Number.isFinite(timestamp)) continue;
       earliestTimestamp = Math.min(earliestTimestamp, timestamp);
       latestTimestamp = Math.max(latestTimestamp, timestamp);
     }
+
+    if (earliestTimestamp === Infinity) return mediaItems;
 
     log('Reading locations from the library');
     const libraryItems = await this.getLibraryItemsByTakenDate({
@@ -422,6 +432,7 @@ export default class Core {
       let nextPageTimestamp: number | null = higherBoundaryDate !== Infinity ? higherBoundaryDate : null;
       do {
         if (!this.isProcessRunning) return mediaItems;
+        const requestedPageId = nextPageId;
         const mediaPage = await readPage(nextPageTimestamp);
         if (!mediaPage?.items?.length) {
           // Keep the timestamp while advancing by token. Without a token,
@@ -429,12 +440,15 @@ export default class Core {
           if (nextPageId) continue;
           break;
         }
+        // Without a token, a page that ends after the requested time repeats newer items: nothing older is left.
+        if (!requestedPageId && !nextPageId && nextPageTimestamp !== null && mediaPage.lastItemTimestamp > nextPageTimestamp) break;
         nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
         mediaPage.items = mediaPage.items.filter((item) => item.timestamp >= lowerBoundaryDate && item.timestamp <= higherBoundaryDate);
         if (!mediaPage.items || mediaPage.items.length === 0) continue;
         log(`Found ${mediaPage.items.length} items`);
         mediaItems.push(...mediaPage.items);
-      } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && nextPageTimestamp >= lowerBoundaryDate));
+        // With a token, the next page can start with more items of the same millisecond as the last one.
+      } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && (nextPageId ? nextPageTimestamp + 1 : nextPageTimestamp) >= lowerBoundaryDate));
     } else if ((Number.isInteger(lowerBoundaryDate) || Number.isInteger(higherBoundaryDate)) && filter.intervalType === 'exclude') {
       let nextPageTimestamp: number | null = null;
       let isRestExcluded = false;
@@ -519,8 +533,8 @@ export default class Core {
       if (isValid !== true) throw new Error(String(isValid));
     }
     // With "Exclude", a reversed interval would match the whole library.
-    if (new Date(filter.lowerBoundaryDate ?? '').getTime() >= new Date(filter.higherBoundaryDate ?? '').getTime()) {
-      throw new Error('Invalid Date Interval: From must be earlier than To');
+    if (new Date(filter.lowerBoundaryDate ?? '').getTime() > new Date(filter.higherBoundaryDate ?? '').getTime()) {
+      throw new Error('Invalid Date Interval: From must not be later than To');
     }
     if (parseInt(filter.lowerBoundarySize ?? '0') >= parseInt(filter.higherBoundarySize ?? '0') &&
         parseInt(filter.lowerBoundarySize ?? '0') > 0 && parseInt(filter.higherBoundarySize ?? '0') > 0) {

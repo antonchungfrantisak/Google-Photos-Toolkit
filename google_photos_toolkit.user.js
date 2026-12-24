@@ -1733,22 +1733,23 @@
   async function mapWithConcurrency(items, maxConcurrent, mapItem) {
       const mappedItems = new Array(items.length);
       let nextIndex = 0;
-      let hasFailed = false;
+      const failures = [];
       const runWorker = async () => {
-          while (nextIndex < items.length && !hasFailed) {
+          while (nextIndex < items.length && failures.length === 0) {
               const index = nextIndex++;
               try {
                   mappedItems[index] = await mapItem(items[index]);
               }
               catch (error) {
-                  hasFailed = true;
-                  throw error;
+                  failures.push(error);
               }
           }
       };
       // Without a valid limit, read one at a time: no worker at all would return an empty list.
       const workerCount = maxConcurrent >= 1 ? Math.min(maxConcurrent, items.length) : 1;
-      await allOrFirstError(Array.from({ length: workerCount }, runWorker));
+      await Promise.all(Array.from({ length: workerCount }, runWorker));
+      if (failures.length > 0)
+          throw failures[0];
       return mappedItems;
   }
   /**
@@ -1947,9 +1948,10 @@
       log(`Item count after filtering: ${result.length}`);
       return result;
   }
-  function toDecimalDegrees(microDeg) {
-      // Values > 360 or < -360 are clearly microdegrees
-      return Math.abs(microDeg) > 360 ? microDeg / 1e7 : microDeg;
+  /** Converts a latitude/longitude pair. Both use the same unit, so one value above 360 shows that both are scaled. */
+  function toDecimalDegrees(coordinates) {
+      const isScaled = coordinates.some((coordinate) => Math.abs(coordinate) > 360);
+      return isScaled ? coordinates.map((coordinate) => coordinate / 1e7) : coordinates;
   }
   function filterByLocation(mediaItems, filter) {
       log('Filtering by location');
@@ -1972,8 +1974,7 @@
               const coords = item.geoLocation?.coordinates;
               if (!coords?.length)
                   return false;
-              const lat = toDecimalDegrees(coords[0]);
-              const lng = toDecimalDegrees(coords[1]);
+              const [lat, lng] = toDecimalDegrees(coords);
               if (lat < south || lat > north)
                   return false;
               // Handle boxes that cross the antimeridian (west > east)
@@ -2443,27 +2444,35 @@
    * @returns ParsedDate object if a valid date was found, null otherwise
    */
   function parseDateFromFilename(filename) {
-      const baseName = filename.replace(/^.*[\\/]/, '');
+      // A copy number, e.g. "(12)" in "2023-05-15 14.30 (12).jpg", is not part of the time.
+      const baseName = filename.replace(/^.*[\\/]/, '').replace(/\s*\(\d{1,3}\)(?=\.[^.]*$|$)/, '');
+      const twelveHourResult = tryParseTwelveHourTime(baseName);
       const sequences = extractDigitSequences(baseName);
       if (sequences.length === 0)
           return null;
       for (let startIdx = 0; startIdx < sequences.length; startIdx++) {
           const result = tryParseFromSequence(sequences, startIdx);
-          if (result)
-              return applyTwelveHourClock(result, baseName);
+          if (!result)
+              continue;
+          const isSameDay = twelveHourResult?.year === result.year && twelveHourResult.month === result.month && twelveHourResult.day === result.day;
+          return isSameDay ? twelveHourResult : result;
       }
-      return null;
+      return twelveHourResult;
   }
-  /** Reads a 12-hour time, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
-  function applyTwelveHourClock(parsedDate, baseName) {
-      const match = /(?<!\d)(0?[1-9]|1[0-2])[.:_-]([0-5]\d)[.:_-]([0-5]\d)[\s_]*([AP])M(?![A-Za-z])/i.exec(baseName);
+  /** Reads a 12-hour time directly after the date, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
+  function tryParseTwelveHourTime(baseName) {
+      const datePattern = /(?<!\d)(\d{4})[._-]?(\d{2})[._-]?(\d{2})/.source;
+      const timePattern = /(0?[1-9]|1[0-2])(?:[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?)?[\s_]*([AP])M(?![A-Za-z])/.source;
+      const match = new RegExp(`${datePattern}[\\s_.,-]+(?:at[\\s_]+)?${timePattern}`, 'i').exec(baseName);
       if (!match)
-          return parsedDate;
-      const hour = (parseInt(match[1], 10) % 12) + (match[4].toUpperCase() === 'P' ? 12 : 0);
-      const minute = parseInt(match[2], 10);
-      const second = parseInt(match[3], 10);
-      const { year, month, day } = parsedDate;
-      return { ...parsedDate, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
+          return null;
+      const [year, month, day] = match.slice(1, 4).map(Number);
+      const hour = (Number(match[4]) % 12) + (match[7].toUpperCase() === 'P' ? 12 : 0);
+      const minute = Number(match[5] ?? 0);
+      const second = Number(match[6] ?? 0);
+      if (!isValidDate(year, month, day, hour, minute, second))
+          return null;
+      return { year, month, day, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
   }
   function tryParseFromSequence(sequences, startIdx) {
       const firstSeq = sequences[startIdx];
@@ -2950,10 +2959,19 @@
           return await this.getAllItems(this.api.getSharedLinks.bind(this.api));
       }
       async getAllMediaInSharedLink(sharedLinkId) {
-          return await this.getAllItems(this.api.getAlbumPage.bind(this.api), sharedLinkId);
+          return await this.getAllMediaInAlbum(sharedLinkId);
       }
       async getAllMediaInAlbum(albumMediaKey) {
-          return await this.getAllItems(this.api.getAlbumPage.bind(this.api), albumMediaKey);
+          // An empty album still has a key. An answer without key and items is no album:
+          // reading it as empty would exclude nothing, and the action would hit those items.
+          const getAlbumPage = async (mediaKey, pageId) => {
+              const page = await this.api.getAlbumPage(mediaKey, pageId);
+              if (!pageId && !page?.mediaKey && !page?.nextPageId && !page?.items?.length) {
+                  throw new Error('Google returned no data for an album. Nothing was changed.');
+              }
+              return page;
+          };
+          return await this.getAllItems(getAlbumPage, albumMediaKey);
       }
       async getAllMediaInAlbumWithContext(albumMediaKey) {
           const items = [];
@@ -3210,22 +3228,27 @@
               return {
                   ...item,
                   fileName: info?.fileName,
+                  timestamp: info?.timestamp ?? item.timestamp,
                   timezoneOffset: info?.timezoneOffset ?? item.timezoneOffset,
               };
           });
           const itemsToUpdate = [];
+          const browserOffsetAt = (timestamp) => -new Date(timestamp).getTimezoneOffset() * 60_000;
           for (const item of itemsWithInfo) {
               if (!item.fileName)
                   continue;
               const parsedDate = parseDateFromFilename(item.fileName);
               if (!parsedDate)
                   continue;
-              // Google shows an item in the item's own time zone, which can differ from this browser's.
-              const browserTimezoneOffset = -new Date(parsedDate.timestamp).getTimezoneOffset() * 60_000;
-              const timezoneOffset = item.timezoneOffset ?? browserTimezoneOffset;
               const fileNameTimeAsUtc = Date.UTC(parsedDate.year, parsedDate.month - 1, parsedDate.day, parsedDate.hour, parsedDate.minute, parsedDate.second);
-              // Pixel phones write UTC in PXL_ names; other names hold local time.
-              const isUtcFileName = item.fileName.startsWith('PXL_');
+              // Pixel phones write UTC in PXL_ names, and a Z after the time means UTC; other names hold local time.
+              const isUtcFileName = /^PXL_|\d{2}[.:_-]?\d{2}Z(?![A-Za-z0-9])/i.test(item.fileName);
+              // Google shows an item in the item's own time zone, which can differ from this browser's.
+              // In the browser's zone, take the offset of the new date: summer time may differ from the old one.
+              let timezoneOffset = item.timezoneOffset ?? null;
+              if (timezoneOffset === null || timezoneOffset === browserOffsetAt(item.timestamp)) {
+                  timezoneOffset = browserOffsetAt(isUtcFileName ? fileNameTimeAsUtc : parsedDate.timestamp);
+              }
               const timestampSec = Math.floor((isUtcFileName ? fileNameTimeAsUtc : fileNameTimeAsUtc - timezoneOffset) / 1000);
               const timezoneSec = Math.floor(timezoneOffset / 1000);
               itemsToUpdate.push({
@@ -3297,7 +3320,7 @@
               const info = infoByKey.get(item.mediaKey);
               const timestamp = info?.timestamp ?? item.timestamp;
               const creationTimestamp = info?.creationTimestamp ?? item.creationTimestamp;
-              const coordinates = (item.geoLocation?.coordinates ?? []).map(toDecimalDegrees);
+              const coordinates = toDecimalDegrees(item.geoLocation?.coordinates ?? []);
               return [
                   item.mediaKey,
                   item.dedupKey,
@@ -3661,8 +3684,17 @@
           }
           if (filteredItems.length > 0 && filter.similarityThreshold) {
               // A photo read from two albums is one photo, not a pair of similar ones.
-              const itemsByDedupKey = new Map(filteredItems.map((item) => [item.dedupKey, item]));
-              filteredItems = await filterSimilar(this, [...itemsByDedupKey.values()], filter);
+              const copiesByDedupKey = new Map();
+              for (const item of filteredItems) {
+                  const copies = copiesByDedupKey.get(item.dedupKey);
+                  if (copies)
+                      copies.push(item);
+                  else
+                      copiesByDedupKey.set(item.dedupKey, [item]);
+              }
+              const similarItems = await filterSimilar(this, [...copiesByDedupKey.values()].map((copies) => copies[0]), filter);
+              // "Remove from album" needs the entry of every album the photo is in.
+              filteredItems = similarItems.flatMap((item) => copiesByDedupKey.get(item.dedupKey) ?? [item]);
           }
           return filteredItems;
       }
@@ -3707,9 +3739,13 @@
           let earliestTimestamp = Infinity;
           let latestTimestamp = -Infinity;
           for (const { timestamp } of itemsWithoutLocationInfo) {
+              if (!Number.isFinite(timestamp))
+                  continue;
               earliestTimestamp = Math.min(earliestTimestamp, timestamp);
               latestTimestamp = Math.max(latestTimestamp, timestamp);
           }
+          if (earliestTimestamp === Infinity)
+              return mediaItems;
           log('Reading locations from the library');
           const libraryItems = await this.getLibraryItemsByTakenDate({
               intervalType: 'include',
@@ -3751,6 +3787,7 @@
               do {
                   if (!this.isProcessRunning)
                       return mediaItems;
+                  const requestedPageId = nextPageId;
                   const mediaPage = await readPage(nextPageTimestamp);
                   if (!mediaPage?.items?.length) {
                       // Keep the timestamp while advancing by token. Without a token,
@@ -3759,13 +3796,17 @@
                           continue;
                       break;
                   }
+                  // Without a token, a page that ends after the requested time repeats newer items: nothing older is left.
+                  if (!requestedPageId && !nextPageId && nextPageTimestamp !== null && mediaPage.lastItemTimestamp > nextPageTimestamp)
+                      break;
                   nextPageTimestamp = mediaPage.lastItemTimestamp - 1;
                   mediaPage.items = mediaPage.items.filter((item) => item.timestamp >= lowerBoundaryDate && item.timestamp <= higherBoundaryDate);
                   if (!mediaPage.items || mediaPage.items.length === 0)
                       continue;
                   log(`Found ${mediaPage.items.length} items`);
                   mediaItems.push(...mediaPage.items);
-              } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && nextPageTimestamp >= lowerBoundaryDate));
+                  // With a token, the next page can start with more items of the same millisecond as the last one.
+              } while ((nextPageId && !nextPageTimestamp) || (nextPageTimestamp && (nextPageId ? nextPageTimestamp + 1 : nextPageTimestamp) >= lowerBoundaryDate));
           }
           else if ((Number.isInteger(lowerBoundaryDate) || Number.isInteger(higherBoundaryDate)) && filter.intervalType === 'exclude') {
               let nextPageTimestamp = null;
@@ -3850,8 +3891,8 @@
                   throw new Error(String(isValid));
           }
           // With "Exclude", a reversed interval would match the whole library.
-          if (new Date(filter.lowerBoundaryDate ?? '').getTime() >= new Date(filter.higherBoundaryDate ?? '').getTime()) {
-              throw new Error('Invalid Date Interval: From must be earlier than To');
+          if (new Date(filter.lowerBoundaryDate ?? '').getTime() > new Date(filter.higherBoundaryDate ?? '').getTime()) {
+              throw new Error('Invalid Date Interval: From must not be later than To');
           }
           if (parseInt(filter.lowerBoundarySize ?? '0') >= parseInt(filter.higherBoundarySize ?? '0') &&
               parseInt(filter.lowerBoundarySize ?? '0') > 0 && parseInt(filter.higherBoundarySize ?? '0') > 0) {

@@ -396,11 +396,20 @@ export default class ApiUtils {
   }
 
   async getAllMediaInSharedLink(sharedLinkId: string): Promise<MediaItem[]> {
-    return await this.getAllItems<MediaItem>(this.api.getAlbumPage.bind(this.api), sharedLinkId);
+    return await this.getAllMediaInAlbum(sharedLinkId);
   }
 
   async getAllMediaInAlbum(albumMediaKey: string): Promise<MediaItem[]> {
-    return await this.getAllItems<MediaItem>(this.api.getAlbumPage.bind(this.api), albumMediaKey);
+    // An empty album still has a key. An answer without key and items is no album:
+    // reading it as empty would exclude nothing, and the action would hit those items.
+    const getAlbumPage = async (mediaKey: string, pageId?: string): Promise<PaginatedPage<MediaItem>> => {
+      const page = await this.api.getAlbumPage(mediaKey, pageId);
+      if (!pageId && !page?.mediaKey && !page?.nextPageId && !page?.items?.length) {
+        throw new Error('Google returned no data for an album. Nothing was changed.');
+      }
+      return page;
+    };
+    return await this.getAllItems<MediaItem>(getAlbumPage, albumMediaKey);
   }
 
   async getAllMediaInAlbumWithContext(albumMediaKey: string): Promise<{ title?: string; items: MediaItem[] }> {
@@ -706,6 +715,7 @@ export default class ApiUtils {
       return {
         ...item,
         fileName: info?.fileName,
+        timestamp: info?.timestamp ?? item.timestamp,
         timezoneOffset: info?.timezoneOffset ?? item.timezoneOffset,
       };
     });
@@ -718,15 +728,14 @@ export default class ApiUtils {
       formattedDate: string;
     }> = [];
 
+    const browserOffsetAt = (timestamp: number): number => -new Date(timestamp).getTimezoneOffset() * 60_000;
+
     for (const item of itemsWithInfo) {
       if (!item.fileName) continue;
 
       const parsedDate = parseDateFromFilename(item.fileName);
       if (!parsedDate) continue;
 
-      // Google shows an item in the item's own time zone, which can differ from this browser's.
-      const browserTimezoneOffset = -new Date(parsedDate.timestamp).getTimezoneOffset() * 60_000;
-      const timezoneOffset = item.timezoneOffset ?? browserTimezoneOffset;
       const fileNameTimeAsUtc = Date.UTC(
         parsedDate.year,
         parsedDate.month - 1,
@@ -735,8 +744,14 @@ export default class ApiUtils {
         parsedDate.minute,
         parsedDate.second
       );
-      // Pixel phones write UTC in PXL_ names; other names hold local time.
-      const isUtcFileName = item.fileName.startsWith('PXL_');
+      // Pixel phones write UTC in PXL_ names, and a Z after the time means UTC; other names hold local time.
+      const isUtcFileName = /^PXL_|\d{2}[.:_-]?\d{2}Z(?![A-Za-z0-9])/i.test(item.fileName);
+      // Google shows an item in the item's own time zone, which can differ from this browser's.
+      // In the browser's zone, take the offset of the new date: summer time may differ from the old one.
+      let timezoneOffset = item.timezoneOffset ?? null;
+      if (timezoneOffset === null || timezoneOffset === browserOffsetAt(item.timestamp)) {
+        timezoneOffset = browserOffsetAt(isUtcFileName ? fileNameTimeAsUtc : parsedDate.timestamp);
+      }
       const timestampSec = Math.floor((isUtcFileName ? fileNameTimeAsUtc : fileNameTimeAsUtc - timezoneOffset) / 1000);
       const timezoneSec = Math.floor(timezoneOffset / 1000);
 
@@ -818,7 +833,7 @@ export default class ApiUtils {
       const info = infoByKey.get(item.mediaKey);
       const timestamp = info?.timestamp ?? item.timestamp;
       const creationTimestamp = info?.creationTimestamp ?? item.creationTimestamp;
-      const coordinates = (item.geoLocation?.coordinates ?? []).map(toDecimalDegrees);
+      const coordinates = toDecimalDegrees(item.geoLocation?.coordinates ?? []);
 
       return [
         item.mediaKey,

@@ -161,6 +161,68 @@ describe('similarity', () => {
   });
 });
 
+describe('findings of the second review', () => {
+  it('keeps every album of a similar photo', async () => {
+    const core = runningCore();
+    vi.spyOn(filters, 'filterSimilar').mockImplementation((_core, items) => Promise.resolve(items));
+    const items = [makeItem('a', { sourceAlbumMediaKey: 'A' }), makeItem('a', { sourceAlbumMediaKey: 'B' }), makeItem('b', { sourceAlbumMediaKey: 'A' })];
+    await expect(core.applyFilters(items, { similarityThreshold: '0.9' }, 'albums')).resolves.toEqual(items);
+  });
+
+  it('stops when Google returns no data for an excluded album, but accepts an empty album', async () => {
+    const core = runningCore();
+    const getAlbumPage = vi.spyOn(core.apiUtils.api, 'getAlbumPage');
+    getAlbumPage.mockResolvedValue(null as never);
+    await expect(core.excludeAlbumItems([makeItem('a')], { albumsExclude: ['A', 'B'] })).rejects.toThrow('no data for an album');
+    getAlbumPage.mockResolvedValue({ mediaKey: 'A', items: [] });
+    await expect(core.excludeAlbumItems([makeItem('a')], { albumsExclude: 'A' })).resolves.toHaveLength(1);
+  });
+
+  it('scales both coordinates of a pair alike', () => {
+    expect(filters.toDecimalDegrees([50, 515000000])).toEqual([0.000005, 51.5]);
+    expect(filters.toDecimalDegrees([50, 8])).toEqual([50, 8]);
+  });
+
+  it('looks up locations when an item has no date', async () => {
+    const core = runningCore();
+    const known = makeItem('a', { geoLocation: {} });
+    vi.spyOn(core, 'getLibraryItemsByTakenDate').mockResolvedValue([known]);
+    const items = await core.addLocationsFromLibrary([makeItem('a'), makeItem('b', { timestamp: undefined as never })]);
+    expect(items.map((item) => item.geoLocation)).toEqual([{}, undefined]);
+  });
+
+  it('accepts equal dates', () => {
+    expect(() => new Core().preChecks({ lowerBoundaryDate: '2024-01-01T00:00', higherBoundaryDate: '2024-01-01T00:00' })).not.toThrow();
+  });
+
+  it('reads a second page of photos taken exactly at "From"', async () => {
+    const core = runningCore();
+    vi.spyOn(core.api, 'getItemsByTakenDate')
+      .mockResolvedValueOnce({ items: [makeItem('a')], lastItemTimestamp: 1000, nextPageId: 'p2' })
+      .mockResolvedValueOnce({ items: [makeItem('b')], lastItemTimestamp: 1000 });
+    const items = await core.getLibraryItemsByTakenDate({ intervalType: 'include', lowerBoundaryDate: new Date(1000).toISOString() });
+    expect(items.map((item) => item.mediaKey)).toEqual(['a', 'b']);
+  });
+
+  it('stops when the same page without a token repeats', async () => {
+    const core = runningCore();
+    const readPage = vi.spyOn(core.api, 'getItemsByTakenDate').mockImplementation(() => {
+      if (readPage.mock.calls.length > 5) throw new Error('endless loop');
+      return Promise.resolve({ items: [makeItem('a', { timestamp: 5000 })], lastItemTimestamp: 5000 });
+    });
+    const items = await core.getLibraryItemsByTakenDate({ intervalType: 'include', lowerBoundaryDate: new Date(1000).toISOString() });
+    expect(items).toHaveLength(1);
+  });
+
+  it('rethrows the failure that came first', async () => {
+    const fail = async (delay: number): Promise<never> => {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      throw new Error(`after ${delay}`);
+    };
+    await expect(mapWithConcurrency([30, 1], 2, fail)).rejects.toThrow('after 1');
+  });
+});
+
 describe('mapWithConcurrency', () => {
   it('keeps the order and the limit', async () => {
     let running = 0;
@@ -201,6 +263,11 @@ describe('dates from filenames', () => {
     ['Screenshot 2023-05-15 at 12.05.09 AM.png', [0, 5, 9]],
     ['Screenshot 2023-05-15 at 12.05.09 PM.png', [12, 5, 9]],
     ['Screenshot 2023-05-15 at 14.30.22.png', [14, 30, 22]],
+    ['Screenshot 20230515_2.30.22 PM.png', [14, 30, 22]],
+    ['2023-05-15-10 PM.jpg', [22, 0, 0]],
+    ['Screenshot 2023-05-15 14.30.22 - printed at 3.14.15 PM.png', [14, 30, 22]],
+    ['2023-05-15 00.00 (12).jpg', [0, 0, 0]],
+    ['2023-05-15 14.30 (12).jpg', [14, 30, 0]],
     ['photo_20230515.jpg', [0, 0, 0]],
   ])('reads the time in %s', (fileName, expectedTime) => {
     const parsedDate = parseDateFromFilename(fileName)!;
@@ -210,13 +277,18 @@ describe('dates from filenames', () => {
     expect([localDate.getHours(), localDate.getMinutes(), localDate.getSeconds()]).toEqual(expectedTime);
   });
 
+  it('reads a PM time whose AM twin is skipped by summer time in some zones', () => {
+    const parsedDate = parseDateFromFilename('Screenshot 2024-03-10 at 02.30.00 PM.png')!;
+    expect([parsedDate.month, parsedDate.day, parsedDate.hour, parsedDate.minute]).toEqual([3, 10, 14, 30]);
+  });
+
   describe('sent to Google', () => {
     const hour = 3_600_000;
     let sentItems: Array<{ timestampSec: number; timezoneSec: number }>;
 
-    async function setDate(fileName: string, timezoneOffset?: number): Promise<void> {
+    async function setDate(fileName: string, timezoneOffset?: number, timestamp?: number): Promise<void> {
       const utils = new ApiUtils({ isProcessRunning: true } as unknown as Core, settings);
-      vi.spyOn(utils, 'getBatchMediaInfoChunked').mockResolvedValue([{ mediaKey: 'a', fileName, timezoneOffset }]);
+      vi.spyOn(utils, 'getBatchMediaInfoChunked').mockResolvedValue([{ mediaKey: 'a', fileName, timezoneOffset, timestamp }]);
       vi.spyOn(utils.api, 'setItemsTimestamp').mockImplementation((items) => {
         sentItems = items;
         return Promise.resolve(null);
@@ -243,8 +315,26 @@ describe('dates from filenames', () => {
       expect(new Date((timestampSec + timezoneSec) * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
     });
 
-    it('reads Pixel names as UTC', async () => {
-      await setDate('PXL_20230515_143022123.jpg', 9 * hour);
+    it('follows summer time when the photo is in the time zone of the browser', async () => {
+      const winter = new Date(2023, 0, 15, 12).getTime();
+      await setDate('IMG_20230715_143022.jpg', -new Date(winter).getTimezoneOffset() * 60_000, winter);
+      expect(sentItems[0].timestampSec * 1000).toBe(new Date(2023, 6, 15, 14, 30, 22).getTime());
+      expect(sentItems[0].timezoneSec).toBe(-new Date(2023, 6, 15, 14, 30, 22).getTimezoneOffset() * 60);
+    });
+
+    it('uses the browser offset at the UTC moment of a Pixel name', async () => {
+      await setDate('PXL_20240310_070000123.jpg');
+      const moment = Date.UTC(2024, 2, 10, 7);
+      expect(sentItems[0]).toMatchObject({ timestampSec: moment / 1000, timezoneSec: -new Date(moment).getTimezoneOffset() * 60 });
+    });
+
+    it('reads a time ending in Z as UTC', async () => {
+      await setDate('IMG_2023-05-15T14-30-22Z.jpg', 9 * hour);
+      expect(new Date(sentItems[0].timestampSec * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
+    });
+
+    it.each(['PXL_20230515_143022123.jpg', 'pxl_20230515_143022123.jpg'])('reads Pixel names as UTC (%s)', async (fileName) => {
+      await setDate(fileName, 9 * hour);
       expect(new Date(sentItems[0].timestampSec * 1000).toISOString()).toBe('2023-05-15T14:30:22.000Z');
       expect(sentItems[0].timezoneSec).toBe(9 * 3600);
     });

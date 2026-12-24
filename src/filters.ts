@@ -141,9 +141,10 @@ export function filterFavorite(mediaItems: MediaItem[], filter: Filter): MediaIt
   return result;
 }
 
-export function toDecimalDegrees(microDeg: number): number {
-  // Values > 360 or < -360 are clearly microdegrees
-  return Math.abs(microDeg) > 360 ? microDeg / 1e7 : microDeg;
+/** Converts a latitude/longitude pair. Both use the same unit, so one value above 360 shows that both are scaled. */
+export function toDecimalDegrees(coordinates: number[]): number[] {
+  const isScaled = coordinates.some((coordinate) => Math.abs(coordinate) > 360);
+  return isScaled ? coordinates.map((coordinate) => coordinate / 1e7) : coordinates;
 }
 
 export function filterByLocation(mediaItems: MediaItem[], filter: Filter): MediaItem[] {
@@ -167,8 +168,7 @@ export function filterByLocation(mediaItems: MediaItem[], filter: Filter): Media
     result = result.filter((item) => {
       const coords = item.geoLocation?.coordinates;
       if (!coords?.length) return false;
-      const lat = toDecimalDegrees(coords[0]);
-      const lng = toDecimalDegrees(coords[1]);
+      const [lat, lng] = toDecimalDegrees(coords);
       if (lat < south || lat > north) return false;
       // Handle boxes that cross the antimeridian (west > east)
       if (west <= east) {

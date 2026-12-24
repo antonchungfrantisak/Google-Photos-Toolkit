@@ -68,30 +68,37 @@ function isValidDate(year: number, month: number, day: number, hour: number, min
  * @returns ParsedDate object if a valid date was found, null otherwise
  */
 export function parseDateFromFilename(filename: string): ParsedDate | null {
-  const baseName = filename.replace(/^.*[\\/]/, '');
+  // A copy number, e.g. "(12)" in "2023-05-15 14.30 (12).jpg", is not part of the time.
+  const baseName = filename.replace(/^.*[\\/]/, '').replace(/\s*\(\d{1,3}\)(?=\.[^.]*$|$)/, '');
 
+  const twelveHourResult = tryParseTwelveHourTime(baseName);
   const sequences = extractDigitSequences(baseName);
 
   if (sequences.length === 0) return null;
 
   for (let startIdx = 0; startIdx < sequences.length; startIdx++) {
     const result = tryParseFromSequence(sequences, startIdx);
-    if (result) return applyTwelveHourClock(result, baseName);
+    if (!result) continue;
+    const isSameDay = twelveHourResult?.year === result.year && twelveHourResult.month === result.month && twelveHourResult.day === result.day;
+    return isSameDay ? twelveHourResult : result;
   }
 
-  return null;
+  return twelveHourResult;
 }
 
-/** Reads a 12-hour time, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
-function applyTwelveHourClock(parsedDate: ParsedDate, baseName: string): ParsedDate {
-  const match = /(?<!\d)(0?[1-9]|1[0-2])[.:_-]([0-5]\d)[.:_-]([0-5]\d)[\s_]*([AP])M(?![A-Za-z])/i.exec(baseName);
-  if (!match) return parsedDate;
+/** Reads a 12-hour time directly after the date, e.g. "WhatsApp Image 2023-05-15 at 2.30.22 PM.jpeg". */
+function tryParseTwelveHourTime(baseName: string): ParsedDate | null {
+  const datePattern = /(?<!\d)(\d{4})[._-]?(\d{2})[._-]?(\d{2})/.source;
+  const timePattern = /(0?[1-9]|1[0-2])(?:[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?)?[\s_]*([AP])M(?![A-Za-z])/.source;
+  const match = new RegExp(`${datePattern}[\\s_.,-]+(?:at[\\s_]+)?${timePattern}`, 'i').exec(baseName);
+  if (!match) return null;
 
-  const hour = (parseInt(match[1], 10) % 12) + (match[4].toUpperCase() === 'P' ? 12 : 0);
-  const minute = parseInt(match[2], 10);
-  const second = parseInt(match[3], 10);
-  const { year, month, day } = parsedDate;
-  return { ...parsedDate, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
+  const [year, month, day] = match.slice(1, 4).map(Number);
+  const hour = (Number(match[4]) % 12) + (match[7].toUpperCase() === 'P' ? 12 : 0);
+  const minute = Number(match[5] ?? 0);
+  const second = Number(match[6] ?? 0);
+  if (!isValidDate(year, month, day, hour, minute, second)) return null;
+  return { year, month, day, hour, minute, second, timestamp: new Date(year, month - 1, day, hour, minute, second).getTime() };
 }
 
 function tryParseFromSequence(
