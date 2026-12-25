@@ -87,18 +87,18 @@ const MONTH_NAME = '(?<monthName>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)
 const YEAR = '(?<year>(?:19|20)\\d{2})';
 const DATE_ORDERS = [
   // 2023-05-15, 20230515, 2023 05 15: needs no rewriting
-  /(?<!\d)(?:19|20)\d{2}[._\s-]?(?:0[1-9]|1[0-2])[._\s-]?(?:0[1-9]|[12]\d|3[01])/,
-  // 2023-May-15
-  new RegExp(`(?<!\\d)${YEAR}[\\s_.-]+${MONTH_NAME}[\\s_.-]+(?<day>\\d{1,2})(?!\\d)`, 'i'),
+  /(?<!\d)(?:19|20)\d{2}[._\s-]{0,3}(?:0[1-9]|1[0-2])[._\s-]{0,3}(?:0[1-9]|[12]\d|3[01])/,
+  // 2023-May-15, but not "2023 May 15, 2024"
+  new RegExp(`(?<!\\d)${YEAR}[\\s_.-]${MONTH_NAME}[\\s_.-](?<day>\\d{1,2})(?!\\d)(?!,?\\s+(?:19|20)\\d{2})`, 'i'),
   // May 15 2023
   new RegExp(`(?<![A-Za-z])${MONTH_NAME}[\\s_.-]+(?<day>\\d{1,2})[\\s_.,-]+${YEAR}(?!\\d)`, 'i'),
   // 15 May 2023
   new RegExp(`(?<!\\d)(?<day>\\d{1,2})[\\s_.-]+${MONTH_NAME}[\\s_.,-]+${YEAR}(?!\\d)`, 'i'),
   // 15-05-2023, also with a time in the same style: 15-05-2023-14-30-22. Not "01-02" in front of "2023-05-15".
-  /(?<telegramMark>@)?(?<!\d)(?<first>\d{2})(?<separator>[._-])(?<second>\d{2})\k<separator>(?<year>(?:19|20)\d{2})(?!\d)(?!\k<separator>\d(?!\d\k<separator>\d{2}\k<separator>\d{2}(?!\d)))/,
+  /(?<telegramMark>(?<=_\d{1,9})@)?(?<!\d)(?<first>\d{2})(?<separator>[._-])(?<second>\d{2})\k<separator>(?<year>(?:19|20)\d{2})(?!\d)(?!\k<separator>\d(?!\d\k<separator>\d{2}\k<separator>\d{2}(?!\d)))/,
 ];
-/** "1920x1080", "10x15cm" */
-const IMAGE_SIZE = /(?<!\d)\d{2,5}\s?[x\u00d7]\s?\d{2,5}(?!\d)/gi;
+/** "1920x1080", "10x15cm", but not "22 x265" */
+const IMAGE_SIZE = /(?<!\d)\d{2,5}(?:[x\u00d7]|\s[x\u00d7]\s)\d{2,5}(?!\d)/gi;
 const EAST_ASIAN_DATE = /(?<!\d)(\d{4})\s?[\u5e74\ub144]\s?(\d{1,2})\s?[\u6708\uc6d4]\s?(\d{1,2})\s?[\u65e5\uc77c]/;
 const EAST_ASIAN_TIME = /(?<!\d)(\d{1,2})\s?[\uc2dc\u6642\u65f6\u70b9]\s?(\d{1,2})\s?[\ubd84\u5206](?:\s?(\d{1,2})\s?[\ucd08\u79d2])?/;
 /** Korean, Japanese and Chinese put AM/PM before the time. */
@@ -134,7 +134,8 @@ function normalizeFirstDate(name: string): string {
 
 function normalizeDatesAndTimes(baseName: string): string {
   const name = baseName
-    .replace(IMAGE_SIZE, '#')
+    // A long word, so that numbers after the size are not read as a time next to the date.
+    .replace(IMAGE_SIZE, 'imagesize')
     .replace(EAST_ASIAN_DATE, (_match, year: string, month: string, day: string) => `${year}-${padded(month)}-${padded(day)} `)
     .replace(EAST_ASIAN_TIME, (_match, ...time: Array<string | undefined>) => time.slice(0, 3).filter((part) => part !== undefined).map(padded).join('-'))
     .replace(LEADING_HALF_OF_DAY, (_match, word: string, time: string) => `${time} ${MORNING_WORDS.includes(word) ? 'AM' : 'PM'}`);
@@ -143,14 +144,14 @@ function normalizeDatesAndTimes(baseName: string): string {
 
 // Up to two short words may connect date and time: "at", "um", "alle", "a las". "printed at" may not.
 const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+(?:[\p{L}\p{M}()]{1,5}[\s_.,]+){1,2}|[\s_.,-]+|(T))?/iuy;
-// The same separator twice: in "14-30 15-06-2022" the 15 is not a second.
-const SEPARATED_TIME = /(?<hour>\d{1,2})(?<separator>[.:_\s-])(?<minute>[0-5]\d)(?:\k<separator>(?<second>[0-5]\d))?(?!\d)/y;
+// Another separator before the seconds only if no number follows: in "14-30_05-10-2021" the 05 is not a second.
+const SEPARATED_TIME = /(?<hour>\d{1,2})(?<separator>[.:_\s-])(?<minute>[0-5]\d)(?:(?:\k<separator>|[.:_-](?=\d{2}(?![.:_-]?\d)))(?<second>[0-5]\d))?(?!\d)/y;
 const COMPACT_TIME = /(?<hour>\d{2})(?<minute>[0-5]\d)(?<second>[0-5]\d)(?:\d{3})?(?!\d)/y;
 const COMPACT_HOUR_AND_MINUTE = /(?<hour>\d{2})(?<minute>[0-5]\d)(?!\d)/y;
 const HOUR_ONLY = /(?<hour>\d{1,2})(?!\d)/y;
 const TWELVE_HOUR_MARK = /[\s_]*([AP])(?:\.\s?)?M(?![A-Za-z])/iy;
 /** "+0900"; a minus is only read after a "T" time, because "-0042" can be a counter. */
-const UTC_OFFSET = /(?:[.,]\d{1,9})?\s?([+-])(0\d|1[0-4]):?(00|30|45)(?!\d)/y;
+const UTC_OFFSET = /(?:[.,]\d{1,9})?\s?([+-])(0\d|1[0-4]):?(00|30|45)(?![\dA-Za-z])/y;
 const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
 
 function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
@@ -179,8 +180,11 @@ function tryParseDateWithTime(baseName: string, startIndex: number): ParsedDate 
     // "0042" in IMG_20230515_0042 is a counter and a lone number can be anything: these need a mark.
     if (timePattern === COMPACT_HOUR_AND_MINUTE && !hasDateTimeMark && !isUtc && !halfOfDay) continue;
     if ((timePattern === HOUR_ONLY || time.hour?.length === 1) && !halfOfDay) continue;
-    // "12 15" with only a space can be two unrelated numbers.
-    if (time.separator?.trim() === '' && time.second === undefined && !halfOfDay) continue;
+    const offsetMatch = matchAt(UTC_OFFSET, baseName, timeEnd + (halfOfDayMatch?.[0].length ?? 0));
+    const hasOffset = offsetMatch !== null && (offsetMatch[1] === '+' || hasDateTimeMark);
+    // Numbers with only spaces between them can be unrelated: "12 15", "pages 12 15 20".
+    const isAfterWord = !hasDateTimeMark && /\p{L}/u.test(dateMatch[0]);
+    if (time.separator?.trim() === '' && (time.second === undefined || isAfterWord) && !halfOfDay && !hasOffset) continue;
 
     let hour = Number(time.hour);
     // Some phones add AM/PM to a 24-hour time; "14.30 PM" stays 14.30.
@@ -190,8 +194,6 @@ function tryParseDateWithTime(baseName: string, startIndex: number): ParsedDate 
     const second = Number(time.second ?? 0);
     if (!isValidDate(year, month, day, hour, minute, second)) continue;
     const timestamp = new Date(year, month - 1, day, hour, minute, second).getTime();
-    const offsetMatch = matchAt(UTC_OFFSET, baseName, timeEnd + (halfOfDayMatch?.[0].length ?? 0));
-    const hasOffset = offsetMatch !== null && (offsetMatch[1] === '+' || hasDateTimeMark);
     const utcOffset = hasOffset ? (offsetMatch[1] === '-' ? -1 : 1) * (Number(offsetMatch[2]) * 60 + Number(offsetMatch[3])) * 60_000 : 0;
     return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}), ...(hasOffset ? { utcOffset } : {}) };
   }
