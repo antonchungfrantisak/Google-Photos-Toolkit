@@ -2461,43 +2461,74 @@
       return null;
   }
   const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-  const MONTH_NAME = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
-  const MONTH_NAME_FIRST = new RegExp(`(?<![A-Za-z])${MONTH_NAME}[\\s_.-]+(\\d{1,2})[\\s_.,-]+(\\d{4})(?!\\d)`, 'gi');
-  const DAY_BEFORE_MONTH_NAME = new RegExp(`(?<!\\d)(\\d{1,2})[\\s_.-]+${MONTH_NAME}[\\s_.,-]+(\\d{4})(?!\\d)`, 'gi');
-  /** "29-10-2021", but not "01-02" in front of "2023-05-15" or "05_15_2042" in "2023_05_15_2042". */
-  const YEAR_LAST = /(@)?(?<!\d)(?<!(?:19|20)\d{2}[._-])(\d{2})([._-])(\d{2})\3((?:19|20)\d{2})(?!\d)(?!\3\d)/g;
+  const MONTH_NAME = '(?<monthName>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+  const YEAR = '(?<year>(?:19|20)\\d{2})';
+  const DATE_ORDERS = [
+      // 2023-05-15, 20230515, 2023 05 15: needs no rewriting
+      /(?<!\d)(?:19|20)\d{2}[._\s-]?(?:0[1-9]|1[0-2])[._\s-]?(?:0[1-9]|[12]\d|3[01])/,
+      // 2023-May-15
+      new RegExp(`(?<!\\d)${YEAR}[\\s_.-]+${MONTH_NAME}[\\s_.-]+(?<day>\\d{1,2})(?!\\d)`, 'i'),
+      // May 15 2023
+      new RegExp(`(?<![A-Za-z])${MONTH_NAME}[\\s_.-]+(?<day>\\d{1,2})[\\s_.,-]+${YEAR}(?!\\d)`, 'i'),
+      // 15 May 2023
+      new RegExp(`(?<!\\d)(?<day>\\d{1,2})[\\s_.-]+${MONTH_NAME}[\\s_.,-]+${YEAR}(?!\\d)`, 'i'),
+      // 15-05-2023, also with a time in the same style: 15-05-2023-14-30-22. Not "01-02" in front of "2023-05-15".
+      /(?<telegramMark>@)?(?<!\d)(?<first>\d{2})(?<separator>[._-])(?<second>\d{2})\k<separator>(?<year>(?:19|20)\d{2})(?!\d)(?!\k<separator>\d(?!\d\k<separator>\d{2}\k<separator>\d{2}(?!\d)))/,
+  ];
+  /** "1920x1080", "10x15cm" */
+  const IMAGE_SIZE = /(?<!\d)\d{2,5}\s?[x\u00d7]\s?\d{2,5}(?!\d)/gi;
+  const EAST_ASIAN_DATE = /(?<!\d)(\d{4})\s?[\u5e74\ub144]\s?(\d{1,2})\s?[\u6708\uc6d4]\s?(\d{1,2})\s?[\u65e5\uc77c]/;
+  const EAST_ASIAN_TIME = /(?<!\d)(\d{1,2})\s?[\uc2dc\u6642\u65f6\u70b9]\s?(\d{1,2})\s?[\ubd84\u5206](?:\s?(\d{1,2})\s?[\ucd08\u79d2])?/;
   /** Korean, Japanese and Chinese put AM/PM before the time. */
-  const LEADING_HALF_OF_DAY = /(오전|午前|上午|오후|午後|下午)[\s_]*(\d{1,2}(?:[.:_\s-]\d{2}){1,2})(?!\d)/g;
-  const MORNING_WORDS = ['오전', '午前', '上午'];
-  /** Rewrites other date orders as "2021-10-29" and a leading AM/PM word as a trailing "AM" or "PM". */
-  function normalizeDatesAndTimes(baseName) {
-      const toIsoDate = (year, month, day) => `${year}-${String(month).padStart(2, '0')}-${day.padStart(2, '0')}`;
-      const monthNumber = (name) => MONTH_NAMES.indexOf(name.slice(0, 3).toLowerCase()) + 1;
-      return baseName
-          .replace(MONTH_NAME_FIRST, (_match, month, day, year) => toIsoDate(year, monthNumber(month), day))
-          .replace(DAY_BEFORE_MONTH_NAME, (_match, day, month, year) => toIsoDate(year, monthNumber(month), day))
-          .replace(YEAR_LAST, (match, telegramMark, first, _separator, second, year) => {
-          if (Number(first) > 12 && Number(second) > 12)
-              return match;
+  const LEADING_HALF_OF_DAY = /(\uc624\uc804|\u5348\u524d|\u4e0a\u5348|\uc624\ud6c4|\u5348\u5f8c|\u4e0b\u5348)[\s_]*(\d{1,2}(?:[.:_\s-]\d{2}){1,2})(?!\d)/;
+  const MORNING_WORDS = ['\uc624\uc804', '\u5348\u524d', '\u4e0a\u5348'];
+  function padded(value) {
+      return String(value).padStart(2, '0');
+  }
+  /** Rewrites the first date in the name as "2021-10-29" if it is in another order. Later dates stay as they are. */
+  function normalizeFirstDate(name) {
+      const matches = DATE_ORDERS.map((pattern) => pattern.exec(name)).filter((match) => match !== null);
+      if (matches.length === 0)
+          return name;
+      const match = matches.reduce((earliest, candidate) => (candidate.index < earliest.index ? candidate : earliest));
+      if (!match.groups)
+          return name;
+      const { year, monthName, day, first, second, telegramMark } = match.groups;
+      let isoDate;
+      if (monthName) {
+          isoDate = `${year}-${padded(MONTH_NAMES.indexOf(monthName.slice(0, 3).toLowerCase()) + 1)}-${padded(day)}`;
+      }
+      else if (telegramMark || Number(first) > 12 || first === second) {
           // Telegram writes "photo_2@29-10-2021_09-30-00.jpg", always with the day first.
-          if (telegramMark || Number(first) > 12 || first === second)
-              return `${telegramMark ?? ''}${toIsoDate(year, Number(second), first)}`;
-          if (Number(second) > 12)
-              return toIsoDate(year, Number(first), second);
-          // Day or month first? A guess could write a wrong date, so this is no date.
-          return '#';
-      })
+          isoDate = `${year}-${second}-${first}`;
+      }
+      else if (Number(second) > 12) {
+          isoDate = `${year}-${first}-${second}`;
+      }
+      else {
+          // Day or month first? A guess could write a wrong date, so this name has no date.
+          return '';
+      }
+      return `${name.slice(0, match.index)}${telegramMark ?? ''}${isoDate}${name.slice(match.index + match[0].length)}`;
+  }
+  function normalizeDatesAndTimes(baseName) {
+      const name = baseName
+          .replace(IMAGE_SIZE, '#')
+          .replace(EAST_ASIAN_DATE, (_match, year, month, day) => `${year}-${padded(month)}-${padded(day)} `)
+          .replace(EAST_ASIAN_TIME, (_match, ...time) => time.slice(0, 3).filter((part) => part !== undefined).map(padded).join('-'))
           .replace(LEADING_HALF_OF_DAY, (_match, word, time) => `${time} ${MORNING_WORDS.includes(word) ? 'AM' : 'PM'}`);
+      return normalizeFirstDate(name);
   }
   // Up to two short words may connect date and time: "at", "um", "alle", "a las". "printed at" may not.
   const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+(?:[\p{L}\p{M}()]{1,5}[\s_.,]+){1,2}|[\s_.,-]+|(T))?/iuy;
-  const SEPARATED_TIME = /(\d{1,2})[.:_\s-]([0-5]\d)(?:[.:_\s-]([0-5]\d))?(?!\d)/y;
-  const COMPACT_TIME = /(\d{2})([0-5]\d)([0-5]\d)(?:\d{3})?(?!\d)/y;
-  const COMPACT_HOUR_AND_MINUTE = /(\d{2})([0-5]\d)(?!\d)/y;
-  const HOUR_ONLY = /(\d{1,2})(?!\d)/y;
+  // The same separator twice: in "14-30 15-06-2022" the 15 is not a second.
+  const SEPARATED_TIME = /(?<hour>\d{1,2})(?<separator>[.:_\s-])(?<minute>[0-5]\d)(?:\k<separator>(?<second>[0-5]\d))?(?!\d)/y;
+  const COMPACT_TIME = /(?<hour>\d{2})(?<minute>[0-5]\d)(?<second>[0-5]\d)(?:\d{3})?(?!\d)/y;
+  const COMPACT_HOUR_AND_MINUTE = /(?<hour>\d{2})(?<minute>[0-5]\d)(?!\d)/y;
+  const HOUR_ONLY = /(?<hour>\d{1,2})(?!\d)/y;
   const TWELVE_HOUR_MARK = /[\s_]*([AP])(?:\.\s?)?M(?![A-Za-z])/iy;
   /** "+0900"; a minus is only read after a "T" time, because "-0042" can be a counter. */
-  const UTC_OFFSET = /(?:[.,]\d{1,9})?([+-])(0\d|1[0-4]):?(00|30|45)(?!\d)/y;
+  const UTC_OFFSET = /(?:[.,]\d{1,9})?\s?([+-])(0\d|1[0-4]):?(00|30|45)(?!\d)/y;
   const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
   function matchAt(pattern, text, index) {
       pattern.lastIndex = index;
@@ -2515,27 +2546,32 @@
       const hasDateTimeMark = dateMatch[4] !== undefined;
       for (const timePattern of [SEPARATED_TIME, COMPACT_TIME, COMPACT_HOUR_AND_MINUTE, HOUR_ONLY]) {
           const timeMatch = matchAt(timePattern, baseName, timeIndex);
-          if (!timeMatch)
+          if (!timeMatch?.groups)
               continue;
+          const time = timeMatch.groups;
           const timeEnd = timeIndex + timeMatch[0].length;
-          const halfOfDay = matchAt(TWELVE_HOUR_MARK, baseName, timeEnd)?.[1].toUpperCase();
+          const halfOfDayMatch = matchAt(TWELVE_HOUR_MARK, baseName, timeEnd);
+          const halfOfDay = halfOfDayMatch?.[1].toUpperCase();
           const isUtc = matchAt(UTC_MARK, baseName, timeEnd) !== null;
           // "0042" in IMG_20230515_0042 is a counter and a lone number can be anything: these need a mark.
           if (timePattern === COMPACT_HOUR_AND_MINUTE && !hasDateTimeMark && !isUtc && !halfOfDay)
               continue;
-          if ((timePattern === HOUR_ONLY || timeMatch[1].length === 1) && !halfOfDay)
+          if ((timePattern === HOUR_ONLY || time.hour?.length === 1) && !halfOfDay)
               continue;
-          let hour = Number(timeMatch[1]);
+          // "12 15" with only a space can be two unrelated numbers.
+          if (time.separator?.trim() === '' && time.second === undefined && !halfOfDay)
+              continue;
+          let hour = Number(time.hour);
           // Some phones add AM/PM to a 24-hour time; "14.30 PM" stays 14.30.
           if (halfOfDay && hour >= 1 && hour <= 12)
               hour = (hour % 12) + (halfOfDay === 'P' ? 12 : 0);
           const [year, month, day] = dateMatch.slice(1, 4).map(Number);
-          const minute = Number(timeMatch[2] ?? 0);
-          const second = Number(timeMatch[3] ?? 0);
+          const minute = Number(time.minute ?? 0);
+          const second = Number(time.second ?? 0);
           if (!isValidDate(year, month, day, hour, minute, second))
               continue;
           const timestamp = new Date(year, month - 1, day, hour, minute, second).getTime();
-          const offsetMatch = matchAt(UTC_OFFSET, baseName, timeEnd);
+          const offsetMatch = matchAt(UTC_OFFSET, baseName, timeEnd + (halfOfDayMatch?.[0].length ?? 0));
           const hasOffset = offsetMatch !== null && (offsetMatch[1] === '+' || hasDateTimeMark);
           const utcOffset = hasOffset ? (offsetMatch[1] === '-' ? -1 : 1) * (Number(offsetMatch[2]) * 60 + Number(offsetMatch[3])) * 60_000 : 0;
           return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}), ...(hasOffset ? { utcOffset } : {}) };

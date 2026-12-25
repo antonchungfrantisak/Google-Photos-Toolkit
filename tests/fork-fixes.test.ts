@@ -331,6 +331,23 @@ describe('dates from filenames', () => {
     ['15 May 2023 14.30.22.jpg', [14, 30, 22]],
     ['15.05.2023 14.30.22.jpg', [14, 30, 22]],
     ['01-02-2023-05-15.jpg', [0, 0, 0]],
+    ['2023-05-15 14-30-22-1920x1080.jpg', [14, 30, 22]],
+    ['20230515_14_30_22_2048x1536.jpg', [14, 30, 22]],
+    ['2023-05-15 May 2023 trip.jpg', [0, 0, 0]],
+    ['2023-05-15 14.30.22 May 2023.jpg', [14, 30, 22]],
+    ['2023-05-15 14.30.22 - 29-10-2021.jpg', [14, 30, 22]],
+    ['2023-05-15 14.30 10x15.jpg', [14, 30, 0]],
+    ['2023-05-15 14-30 15-06-2022.jpg', [14, 30, 0]],
+    ['20230515_12 15-06-2022.jpg', [0, 0, 0]],
+    ['Scan_15-05-2023_10x15cm.jpg', [0, 0, 0]],
+    ['photo_1@15-05-2023_14-30-22-1920x1080.jpg', [14, 30, 22]],
+    ['IMG_2023-May-15_2042.jpg', [0, 0, 0]],
+    ['15-05-2023-14-30-22.jpg', [14, 30, 22]],
+    ['\u622a\u5c4f2023\u5e7405\u670815\u65e5 \u4e0b\u53482.30.22.png', [14, 30, 22]],
+    ['\uc2a4\ud06c\ub9b0\uc0f7 2023-05-15 \uc624\ud6c4 2\uc2dc 30\ubd84 22\ucd08.png', [14, 30, 22]],
+    ['2023\ub144 5\uc6d4 15\uc77c 14\uc2dc 30\ubd84.png', [14, 30, 0]],
+    ['KakaoTalk_20230515_143022123.jpg', [14, 30, 22]],
+    ['KakaoTalk_Photo_2023-05-15-14-30-22-1.jpg', [14, 30, 22]],
     ['2023_05_15_0042.jpg', [0, 0, 0]],
     ['2023_05_15_2042.jpg', [0, 0, 0]],
     ['DSC_0001_15-05-2023_14-30-22.jpg', [14, 30, 22]],
@@ -414,6 +431,16 @@ describe('dates from filenames', () => {
     it.each([['+0900', 9], ['-05:00', -5], ['+0530', 5.5]] as const)('uses the time zone in the name (%s)', async (text, offsetHours) => {
       await setDate(`2023-05-15T14-30-22.123${text}.jpg`, 3 * hour);
       expect(sentItems[0]).toMatchObject({ timestampSec: Date.UTC(2023, 4, 15, 14, 30, 22) / 1000 - offsetHours * 3600, timezoneSec: offsetHours * 3600 });
+    });
+
+    it.each(['Photo May 15 2023, 2 30 22 PM +0900.jpg', '2023-05-15 14.30.22 +0900.jpg'])('uses a time zone after a space or PM (%s)', async (fileName) => {
+      await setDate(fileName, 3 * hour);
+      expect(sentItems[0]).toMatchObject({ timestampSec: Date.UTC(2023, 4, 15, 5, 30, 22) / 1000, timezoneSec: 9 * 3600 });
+    });
+
+    it('reads no time zone from an image size', async () => {
+      await setDate('2023-05-15T14-30-22-0800x0600.jpg', 3 * hour);
+      expect(sentItems[0]).toMatchObject({ timestampSec: Date.UTC(2023, 4, 15, 11, 30, 22) / 1000, timezoneSec: 3 * 3600 });
     });
 
     it('ignores a Z that belongs to another time', async () => {
