@@ -73,19 +73,20 @@ export function parseDateFromFilename(filename: string): ParsedDate | null {
   if (sequences.length === 0) return null;
 
   for (let startIdx = 0; startIdx < sequences.length; startIdx++) {
-    const result = tryParseDateWithTime(baseName, sequences[startIdx].index) ?? tryParseFromSequence(sequences, startIdx);
+    const result = tryParseDateWithTime(baseName, sequences[startIdx].index) ?? tryParseFromSequence(baseName, sequences, startIdx);
     if (result) return result;
   }
 
   return null;
 }
 
-const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+at[\s_]+|[\s_.,-]+|(T))?/iy;
+// Up to two short words may connect date and time: "at", "um", "alle", "a las". "printed at" may not.
+const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+(?:[\p{L}\p{M}()]{1,5}[\s_.,]+){1,2}|[\s_.,-]+|(T))?/iuy;
 const SEPARATED_TIME = /(\d{1,2})[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?(?!\d)/y;
 const COMPACT_TIME = /(\d{2})([0-5]\d)([0-5]\d)(?:\d{3})?(?!\d)/y;
 const COMPACT_HOUR_AND_MINUTE = /(\d{2})([0-5]\d)(?!\d)/y;
 const HOUR_ONLY = /(\d{1,2})(?!\d)/y;
-const TWELVE_HOUR_MARK = /[\s_]*([AP])M(?![A-Za-z])/iy;
+const TWELVE_HOUR_MARK = /[\s_]*([AP])(?:\.\s?)?M(?![A-Za-z])/iy;
 const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
 
 function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
@@ -126,17 +127,19 @@ function tryParseDateWithTime(baseName: string, startIndex: number): ParsedDate 
   return null;
 }
 
-/** True if at most `maxLength` characters separate a number from the one before it. */
-function isNextTo(sequences: Array<{ value: string; index: number }>, sequenceIdx: number, maxLength: number): boolean {
+/** The text between a number and the one before it. */
+function gapBefore(baseName: string, sequences: Array<{ value: string; index: number }>, sequenceIdx: number): string {
   const previous = sequences[sequenceIdx - 1];
-  return sequences[sequenceIdx].index - (previous.index + previous.value.length) <= maxLength;
+  return baseName.slice(previous.index + previous.value.length, sequences[sequenceIdx].index);
 }
 
-/** " at " and " um " still connect a date and a time; a longer text does not. */
-const MAX_GAP_AFTER_DATE = 4;
+/** Symbols and short words such as "T", "um" or "a la(s)" connect a date and a time; "printed at" does not. */
+const DATE_TIME_CONNECTOR = /^[^\p{L}]*(?:[\p{L}\p{M}]{1,5}(?![\p{L}\p{M}])[^\p{L}]*){0,3}$/u;
+/** Separators inside a time, also "h" and "m". */
 const MAX_GAP_IN_TIME = 2;
 
 function tryParseFromSequence(
+  baseName: string,
   sequences: Array<{ value: string; index: number }>,
   startIdx: number
 ): ParsedDate | null {
@@ -144,7 +147,7 @@ function tryParseFromSequence(
 
   // Case 1: First sequence is exactly 4 digits (year)
   if (firstSeq.value.length === 4) {
-    return tryParseWithSeparateComponents(sequences, startIdx);
+    return tryParseWithSeparateComponents(baseName, sequences, startIdx);
   }
 
   // Case 2: First sequence is 8 digits (YYYYMMDD) - look for separate time sequence
@@ -153,7 +156,7 @@ function tryParseFromSequence(
     if (dateResult && startIdx + 1 < sequences.length) {
       const nextSeq = sequences[startIdx + 1];
       // HHMMSS, or HHMMSS plus milliseconds as in PXL_20230515_143022123.jpg
-      if ((nextSeq.value.length === 6 || nextSeq.value.length === 9) && isNextTo(sequences, startIdx + 1, MAX_GAP_AFTER_DATE)) {
+      if ((nextSeq.value.length === 6 || nextSeq.value.length === 9) && DATE_TIME_CONNECTOR.test(gapBefore(baseName, sequences, startIdx + 1))) {
         const timeResult = tryParseTimeSequence(nextSeq.value);
         if (timeResult) {
           const fullDate = new Date(
@@ -248,6 +251,7 @@ function tryParseConcatenatedFormat(digits: string): ParsedDate | null {
  * Parse date when components are separated (e.g., 2023-05-15-14-30-22).
  */
 function tryParseWithSeparateComponents(
+  baseName: string,
   sequences: Array<{ value: string; index: number }>,
   yearIdx: number
 ): ParsedDate | null {
@@ -290,7 +294,12 @@ function tryParseWithSeparateComponents(
     }
   }
 
-  if (foundDay && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_AFTER_DATE)) {
+  const gapAfterDate = foundDay && seqIdx < sequences.length ? gapBefore(baseName, sequences, seqIdx) : '';
+  const isTimeNext = foundDay && seqIdx < sequences.length && DATE_TIME_CONNECTOR.test(gapAfterDate);
+  const compactTime = isTimeNext && [6, 9].includes(sequences[seqIdx].value.length) ? tryParseTimeSequence(sequences[seqIdx].value) : null;
+  if (compactTime) ({ hour, minute, second } = compactTime);
+
+  if (isTimeNext && sequences[seqIdx].value.length === 2) {
     const hourVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (hourVal !== null && hourVal >= 0 && hourVal <= 23) {
       hour = hourVal;
@@ -299,7 +308,7 @@ function tryParseWithSeparateComponents(
     }
   }
 
-  if (foundHour && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_IN_TIME)) {
+  if (foundHour && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && gapBefore(baseName, sequences, seqIdx).length <= MAX_GAP_IN_TIME) {
     const minuteVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (minuteVal !== null && minuteVal >= 0 && minuteVal <= 59) {
       minute = minuteVal;
@@ -308,7 +317,10 @@ function tryParseWithSeparateComponents(
     }
   }
 
-  if (foundMinute && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && isNextTo(sequences, seqIdx, MAX_GAP_IN_TIME)) {
+  // After a word, a lone number is no hour: "2023-05-15 beach 12".
+  if (foundHour && !foundMinute && /\p{L}/u.test(gapAfterDate)) hour = 0;
+
+  if (foundMinute && seqIdx < sequences.length && sequences[seqIdx].value.length === 2 && gapBefore(baseName, sequences, seqIdx).length <= MAX_GAP_IN_TIME) {
     const secondVal = extractTwoDigitValue(sequences[seqIdx].value);
     if (secondVal !== null && secondVal >= 0 && secondVal <= 59) {
       second = secondVal;
