@@ -25,6 +25,8 @@ export interface ParsedDate {
   second: number;
   /** The name says that its time is UTC (a Z after the time). */
   isUtc?: true;
+  /** The offset written after the time, e.g. "+0900", in milliseconds. */
+  utcOffset?: number;
 }
 
 function extractDigitSequences(str: string): Array<{ value: string; index: number }> {
@@ -66,7 +68,7 @@ function isValidDate(year: number, month: number, day: number, hour: number, min
  */
 export function parseDateFromFilename(filename: string): ParsedDate | null {
   // A copy number, e.g. "(12)" in "2023-05-15 14.30 (12).jpg", is not part of the time.
-  const baseName = filename.replace(/^.*[\\/]/, '').replace(/(?:\s*\(\d{1,3}\))+(?=\.[^.]*$|$)/, '');
+  const baseName = normalizeDatesAndTimes(filename.normalize('NFC').replace(/^.*[\\/]/, '').replace(/(?:\s*\(\d{1,3}\))+(?=\.[^.]*$|$)/, ''));
 
   const sequences = extractDigitSequences(baseName);
 
@@ -80,13 +82,43 @@ export function parseDateFromFilename(filename: string): ParsedDate | null {
   return null;
 }
 
+const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MONTH_NAME = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const MONTH_NAME_FIRST = new RegExp(`(?<![A-Za-z])${MONTH_NAME}[\\s_.-]+(\\d{1,2})[\\s_.,-]+(\\d{4})(?!\\d)`, 'gi');
+const DAY_BEFORE_MONTH_NAME = new RegExp(`(?<!\\d)(\\d{1,2})[\\s_.-]+${MONTH_NAME}[\\s_.,-]+(\\d{4})(?!\\d)`, 'gi');
+/** "29-10-2021", but not "01-02" in front of "2023-05-15" or "05_15_2042" in "2023_05_15_2042". */
+const YEAR_LAST = /(@)?(?<!\d)(?<!(?:19|20)\d{2}[._-])(\d{2})([._-])(\d{2})\3((?:19|20)\d{2})(?!\d)(?!\3\d)/g;
+/** Korean, Japanese and Chinese put AM/PM before the time. */
+const LEADING_HALF_OF_DAY = /(오전|午前|上午|오후|午後|下午)[\s_]*(\d{1,2}(?:[.:_\s-]\d{2}){1,2})(?!\d)/g;
+const MORNING_WORDS = ['오전', '午前', '上午'];
+
+/** Rewrites other date orders as "2021-10-29" and a leading AM/PM word as a trailing "AM" or "PM". */
+function normalizeDatesAndTimes(baseName: string): string {
+  const toIsoDate = (year: string, month: number, day: string): string => `${year}-${String(month).padStart(2, '0')}-${day.padStart(2, '0')}`;
+  const monthNumber = (name: string): number => MONTH_NAMES.indexOf(name.slice(0, 3).toLowerCase()) + 1;
+  return baseName
+    .replace(MONTH_NAME_FIRST, (_match, month: string, day: string, year: string) => toIsoDate(year, monthNumber(month), day))
+    .replace(DAY_BEFORE_MONTH_NAME, (_match, day: string, month: string, year: string) => toIsoDate(year, monthNumber(month), day))
+    .replace(YEAR_LAST, (match, telegramMark: string | undefined, first: string, _separator: string, second: string, year: string) => {
+      if (Number(first) > 12 && Number(second) > 12) return match;
+      // Telegram writes "photo_2@29-10-2021_09-30-00.jpg", always with the day first.
+      if (telegramMark || Number(first) > 12 || first === second) return `${telegramMark ?? ''}${toIsoDate(year, Number(second), first)}`;
+      if (Number(second) > 12) return toIsoDate(year, Number(first), second);
+      // Day or month first? A guess could write a wrong date, so this is no date.
+      return '#';
+    })
+    .replace(LEADING_HALF_OF_DAY, (_match, word: string, time: string) => `${time} ${MORNING_WORDS.includes(word) ? 'AM' : 'PM'}`);
+}
+
 // Up to two short words may connect date and time: "at", "um", "alle", "a las". "printed at" may not.
 const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+(?:[\p{L}\p{M}()]{1,5}[\s_.,]+){1,2}|[\s_.,-]+|(T))?/iuy;
-const SEPARATED_TIME = /(\d{1,2})[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?(?!\d)/y;
+const SEPARATED_TIME = /(\d{1,2})[.:_\s-]([0-5]\d)(?:[.:_\s-]([0-5]\d))?(?!\d)/y;
 const COMPACT_TIME = /(\d{2})([0-5]\d)([0-5]\d)(?:\d{3})?(?!\d)/y;
 const COMPACT_HOUR_AND_MINUTE = /(\d{2})([0-5]\d)(?!\d)/y;
 const HOUR_ONLY = /(\d{1,2})(?!\d)/y;
 const TWELVE_HOUR_MARK = /[\s_]*([AP])(?:\.\s?)?M(?![A-Za-z])/iy;
+/** "+0900"; a minus is only read after a "T" time, because "-0042" can be a counter. */
+const UTC_OFFSET = /(?:[.,]\d{1,9})?([+-])(0\d|1[0-4]):?(00|30|45)(?!\d)/y;
 const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
 
 function matchAt(pattern: RegExp, text: string, index: number): RegExpExecArray | null {
@@ -122,7 +154,10 @@ function tryParseDateWithTime(baseName: string, startIndex: number): ParsedDate 
     const second = Number(timeMatch[3] ?? 0);
     if (!isValidDate(year, month, day, hour, minute, second)) continue;
     const timestamp = new Date(year, month - 1, day, hour, minute, second).getTime();
-    return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}) };
+    const offsetMatch = matchAt(UTC_OFFSET, baseName, timeEnd);
+    const hasOffset = offsetMatch !== null && (offsetMatch[1] === '+' || hasDateTimeMark);
+    const utcOffset = hasOffset ? (offsetMatch[1] === '-' ? -1 : 1) * (Number(offsetMatch[2]) * 60 + Number(offsetMatch[3])) * 60_000 : 0;
+    return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}), ...(hasOffset ? { utcOffset } : {}) };
   }
   return null;
 }

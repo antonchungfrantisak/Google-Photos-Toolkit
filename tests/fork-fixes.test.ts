@@ -325,6 +325,19 @@ describe('dates from filenames', () => {
     ['Photo 2023 05 15 143022.jpg', [14, 30, 22]],
     ['Bild 2023-05-15 um 14\ua78930\ua78922.png', [14, 30, 22]],
     ['2023-05-15 beach 12.jpg', [0, 0, 0]],
+    ['photo_2@15-05-2023_14-30-22.jpg', [14, 30, 22]],
+    ['Photo May 15 2023, 2 30 22 PM.jpg', [14, 30, 22]],
+    ['Photo May 15, 2023, 14 30 22.jpg', [14, 30, 22]],
+    ['15 May 2023 14.30.22.jpg', [14, 30, 22]],
+    ['15.05.2023 14.30.22.jpg', [14, 30, 22]],
+    ['01-02-2023-05-15.jpg', [0, 0, 0]],
+    ['2023_05_15_0042.jpg', [0, 0, 0]],
+    ['2023_05_15_2042.jpg', [0, 0, 0]],
+    ['DSC_0001_15-05-2023_14-30-22.jpg', [14, 30, 22]],
+    ['스크린샷 2023-05-15 오후 2.30.22.png', [14, 30, 22]],
+    ['스크린샷 2023-05-15 오전 12.05.09.png', [0, 5, 9]],
+    ['스크린샷 2023-05-15 오후 2.30.22.png'.normalize('NFD'), [14, 30, 22]],
+    ['截屏2023-05-15 下午2.30.22.png', [14, 30, 22]],
     ['Schermata 2023-05-15 alle 14.30.22.png', [14, 30, 22]],
     ['Capture d\u2019e\u0301cran 2023-05-15 a\u0300 14.30.22.png', [14, 30, 22]],
     ['Captura de Tela 2023-05-15 \u00e0s 14.30.22.png', [14, 30, 22]],
@@ -339,6 +352,14 @@ describe('dates from filenames', () => {
     expect([parsedDate.hour, parsedDate.minute, parsedDate.second]).toEqual(expectedTime);
     const localDate = new Date(parsedDate.timestamp);
     expect([localDate.getHours(), localDate.getMinutes(), localDate.getSeconds()]).toEqual(expectedTime);
+  });
+
+  it.each(['IMG_05-10-2021_09-30-00.jpg', '05.10.2021.jpg'])('skips a date that can be read two ways (%s)', (fileName) => {
+    expect(parseDateFromFilename(fileName)).toBeNull();
+  });
+
+  it('reads the day first in Telegram names', () => {
+    expect(parseDateFromFilename('photo_2@05-10-2021_09-30-00.jpg')).toMatchObject({ year: 2021, month: 10, day: 5, hour: 9, minute: 30 });
   });
 
   it('reads a PM time whose AM twin is skipped by summer time in some zones', () => {
@@ -383,6 +404,16 @@ describe('dates from filenames', () => {
       await setDate('IMG_20230715_143022.jpg', -new Date(winter).getTimezoneOffset() * 60_000, winter);
       expect(sentItems[0].timestampSec * 1000).toBe(new Date(2023, 6, 15, 14, 30, 22).getTime());
       expect(sentItems[0].timezoneSec).toBe(-new Date(2023, 6, 15, 14, 30, 22).getTimezoneOffset() * 60);
+    });
+
+    it('reads OneDrive names from iOS as UTC', async () => {
+      await setDate('20230515_143022123_iOS.jpg', 9 * hour);
+      expect(sentItems[0]).toMatchObject({ timestampSec: Date.UTC(2023, 4, 15, 14, 30, 22) / 1000, timezoneSec: 9 * 3600 });
+    });
+
+    it.each([['+0900', 9], ['-05:00', -5], ['+0530', 5.5]] as const)('uses the time zone in the name (%s)', async (text, offsetHours) => {
+      await setDate(`2023-05-15T14-30-22.123${text}.jpg`, 3 * hour);
+      expect(sentItems[0]).toMatchObject({ timestampSec: Date.UTC(2023, 4, 15, 14, 30, 22) / 1000 - offsetHours * 3600, timezoneSec: offsetHours * 3600 });
     });
 
     it('ignores a Z that belongs to another time', async () => {

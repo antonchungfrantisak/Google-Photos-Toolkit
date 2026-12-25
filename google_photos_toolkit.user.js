@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Google Photos Toolkit
 // @description Bulk organize your media
-// @version     3.4.0
+// @version     3.4.1
 // @author      xob0t
 // @homepageURL https://github.com/antonchungfrantisak/Google-Photos-Toolkit#readme
 // @supportURL  https://github.com/antonchungfrantisak/Google-Photos-Toolkit
@@ -2449,7 +2449,7 @@
    */
   function parseDateFromFilename(filename) {
       // A copy number, e.g. "(12)" in "2023-05-15 14.30 (12).jpg", is not part of the time.
-      const baseName = filename.replace(/^.*[\\/]/, '').replace(/(?:\s*\(\d{1,3}\))+(?=\.[^.]*$|$)/, '');
+      const baseName = normalizeDatesAndTimes(filename.normalize('NFC').replace(/^.*[\\/]/, '').replace(/(?:\s*\(\d{1,3}\))+(?=\.[^.]*$|$)/, ''));
       const sequences = extractDigitSequences(baseName);
       if (sequences.length === 0)
           return null;
@@ -2460,13 +2460,44 @@
       }
       return null;
   }
+  const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const MONTH_NAME = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+  const MONTH_NAME_FIRST = new RegExp(`(?<![A-Za-z])${MONTH_NAME}[\\s_.-]+(\\d{1,2})[\\s_.,-]+(\\d{4})(?!\\d)`, 'gi');
+  const DAY_BEFORE_MONTH_NAME = new RegExp(`(?<!\\d)(\\d{1,2})[\\s_.-]+${MONTH_NAME}[\\s_.,-]+(\\d{4})(?!\\d)`, 'gi');
+  /** "29-10-2021", but not "01-02" in front of "2023-05-15" or "05_15_2042" in "2023_05_15_2042". */
+  const YEAR_LAST = /(@)?(?<!\d)(?<!(?:19|20)\d{2}[._-])(\d{2})([._-])(\d{2})\3((?:19|20)\d{2})(?!\d)(?!\3\d)/g;
+  /** Korean, Japanese and Chinese put AM/PM before the time. */
+  const LEADING_HALF_OF_DAY = /(오전|午前|上午|오후|午後|下午)[\s_]*(\d{1,2}(?:[.:_\s-]\d{2}){1,2})(?!\d)/g;
+  const MORNING_WORDS = ['오전', '午前', '上午'];
+  /** Rewrites other date orders as "2021-10-29" and a leading AM/PM word as a trailing "AM" or "PM". */
+  function normalizeDatesAndTimes(baseName) {
+      const toIsoDate = (year, month, day) => `${year}-${String(month).padStart(2, '0')}-${day.padStart(2, '0')}`;
+      const monthNumber = (name) => MONTH_NAMES.indexOf(name.slice(0, 3).toLowerCase()) + 1;
+      return baseName
+          .replace(MONTH_NAME_FIRST, (_match, month, day, year) => toIsoDate(year, monthNumber(month), day))
+          .replace(DAY_BEFORE_MONTH_NAME, (_match, day, month, year) => toIsoDate(year, monthNumber(month), day))
+          .replace(YEAR_LAST, (match, telegramMark, first, _separator, second, year) => {
+          if (Number(first) > 12 && Number(second) > 12)
+              return match;
+          // Telegram writes "photo_2@29-10-2021_09-30-00.jpg", always with the day first.
+          if (telegramMark || Number(first) > 12 || first === second)
+              return `${telegramMark ?? ''}${toIsoDate(year, Number(second), first)}`;
+          if (Number(second) > 12)
+              return toIsoDate(year, Number(first), second);
+          // Day or month first? A guess could write a wrong date, so this is no date.
+          return '#';
+      })
+          .replace(LEADING_HALF_OF_DAY, (_match, word, time) => `${time} ${MORNING_WORDS.includes(word) ? 'AM' : 'PM'}`);
+  }
   // Up to two short words may connect date and time: "at", "um", "alle", "a las". "printed at" may not.
   const DATE_AND_SEPARATOR = /(\d{4})[._-]?(\d{2})[._-]?(\d{2})(?:[\s_.,-]+(?:[\p{L}\p{M}()]{1,5}[\s_.,]+){1,2}|[\s_.,-]+|(T))?/iuy;
-  const SEPARATED_TIME = /(\d{1,2})[.:_-]([0-5]\d)(?:[.:_-]([0-5]\d))?(?!\d)/y;
+  const SEPARATED_TIME = /(\d{1,2})[.:_\s-]([0-5]\d)(?:[.:_\s-]([0-5]\d))?(?!\d)/y;
   const COMPACT_TIME = /(\d{2})([0-5]\d)([0-5]\d)(?:\d{3})?(?!\d)/y;
   const COMPACT_HOUR_AND_MINUTE = /(\d{2})([0-5]\d)(?!\d)/y;
   const HOUR_ONLY = /(\d{1,2})(?!\d)/y;
   const TWELVE_HOUR_MARK = /[\s_]*([AP])(?:\.\s?)?M(?![A-Za-z])/iy;
+  /** "+0900"; a minus is only read after a "T" time, because "-0042" can be a counter. */
+  const UTC_OFFSET = /(?:[.,]\d{1,9})?([+-])(0\d|1[0-4]):?(00|30|45)(?!\d)/y;
   const UTC_MARK = /(?:[.,]\d{1,9})?Z(?![A-Za-z0-9])/iy;
   function matchAt(pattern, text, index) {
       pattern.lastIndex = index;
@@ -2504,7 +2535,10 @@
           if (!isValidDate(year, month, day, hour, minute, second))
               continue;
           const timestamp = new Date(year, month - 1, day, hour, minute, second).getTime();
-          return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}) };
+          const offsetMatch = matchAt(UTC_OFFSET, baseName, timeEnd);
+          const hasOffset = offsetMatch !== null && (offsetMatch[1] === '+' || hasDateTimeMark);
+          const utcOffset = hasOffset ? (offsetMatch[1] === '-' ? -1 : 1) * (Number(offsetMatch[2]) * 60 + Number(offsetMatch[3])) * 60_000 : 0;
+          return { timestamp, year, month, day, hour, minute, second, ...(isUtc ? { isUtc } : {}), ...(hasOffset ? { utcOffset } : {}) };
       }
       return null;
   }
@@ -3292,14 +3326,16 @@
               if (!parsedDate)
                   continue;
               const fileNameTimeAsUtc = Date.UTC(parsedDate.year, parsedDate.month - 1, parsedDate.day, parsedDate.hour, parsedDate.minute, parsedDate.second);
-              // Pixel phones write UTC in PXL_ names, and a Z after the time means UTC; other names hold local time.
-              const isUtcFileName = parsedDate.isUtc === true || /^PXL_/i.test(item.fileName);
+              // Pixel phones (PXL_...) and OneDrive on iOS (20230515_143022123_iOS) write UTC, and a Z after the time means UTC.
+              // Other names hold local time.
+              const isUtcFileName = parsedDate.isUtc === true || /^PXL_|^\d{8}_\d{9}_iOS/i.test(item.fileName);
               // Google shows an item in the item's own time zone, which can differ from this browser's.
               // In the browser's zone, take the offset of the new date: summer time may differ from the old one.
               let timezoneOffset = item.timezoneOffset ?? null;
               if (timezoneOffset === null || timezoneOffset === browserOffsetAt(item.timestamp)) {
                   timezoneOffset = browserOffsetAt(isUtcFileName ? fileNameTimeAsUtc : parsedDate.timestamp);
               }
+              timezoneOffset = parsedDate.utcOffset ?? timezoneOffset;
               const timestampSec = Math.floor((isUtcFileName ? fileNameTimeAsUtc : fileNameTimeAsUtc - timezoneOffset) / 1000);
               const timezoneSec = Math.floor(timezoneOffset / 1000);
               itemsToUpdate.push({
@@ -4332,7 +4368,7 @@
       }
   }
 
-  const version = `v${"3.4.0"}`;
+  const version = `v${"3.4.1"}`;
   const homepage = "https://github.com/antonchungfrantisak/Google-Photos-Toolkit#readme";
   function htmlTemplatePrep(template) {
       return template.replace('%version%', version).replace('%homepage%', homepage);

@@ -22,6 +22,10 @@ Tampermonkey then updates the script from this repository.
 
 ## Changes in this fork
 
+### 3.4.1
+
+- **Date from Name:** reads Telegram (`photo_2@29-10-2021_09-30-00.jpg`) and Dropbox (`Photo Dec 26 2024, 11 15 30 PM.jpg`) names, AM/PM in Korean, Japanese and Chinese screenshot names, UTC times in OneDrive names from iOS, and time zones such as `+0900`. Dates that can be read two ways, such as `05-10-2021`, are skipped.
+
 ### 3.4.0
 
 - **Location filter:** "No Location" also matched photos that have a location when the source was Search, Favorites, Albums, Shared or "Date Uploaded", because Google leaves the location out of those lists. The script now looks it up in the library. Items whose location stays unknown match neither choice.

@@ -744,14 +744,16 @@ export default class ApiUtils {
         parsedDate.minute,
         parsedDate.second
       );
-      // Pixel phones write UTC in PXL_ names, and a Z after the time means UTC; other names hold local time.
-      const isUtcFileName = parsedDate.isUtc === true || /^PXL_/i.test(item.fileName);
+      // Pixel phones (PXL_...) and OneDrive on iOS (20230515_143022123_iOS) write UTC, and a Z after the time means UTC.
+      // Other names hold local time.
+      const isUtcFileName = parsedDate.isUtc === true || /^PXL_|^\d{8}_\d{9}_iOS/i.test(item.fileName);
       // Google shows an item in the item's own time zone, which can differ from this browser's.
       // In the browser's zone, take the offset of the new date: summer time may differ from the old one.
       let timezoneOffset = item.timezoneOffset ?? null;
       if (timezoneOffset === null || timezoneOffset === browserOffsetAt(item.timestamp)) {
         timezoneOffset = browserOffsetAt(isUtcFileName ? fileNameTimeAsUtc : parsedDate.timestamp);
       }
+      timezoneOffset = parsedDate.utcOffset ?? timezoneOffset;
       const timestampSec = Math.floor((isUtcFileName ? fileNameTimeAsUtc : fileNameTimeAsUtc - timezoneOffset) / 1000);
       const timezoneSec = Math.floor(timezoneOffset / 1000);
 
